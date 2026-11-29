@@ -415,8 +415,8 @@ def network_dropped_packets() -> int:
                 if len(fields) >= 4:
                     try:
                         dropped += int(fields[3])
-                        if len(fields) >= 16:
-                            dropped += int(fields[12])
+                        if len(fields) >= 12:
+                            dropped += int(fields[11])
                         interfaces += 1
                     except Exception as e:
                         logger.debug(f"Dropped packets parse error: {e}")

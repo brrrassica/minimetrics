@@ -47,6 +47,18 @@ class CommandOutputParsingTests(unittest.TestCase):
         self.assertAlmostEqual(exporter.cpu_usage(), 2.0)
 
     @patch("exporter.run_cmd")
+    def test_network_dropped_packets_sums_rx_and_tx_drops(self, run_cmd):
+        run_cmd.return_value = (
+            "Inter-|   Receive                        "
+            "|                    Transmit\n"
+            " face |bytes    packets errs drop fifo "
+            "|colls  carrier  condensed  drop fifo\n"
+            "  eth0: 1000 10 0 2 0 0 0 0 0 0 0 3 0\n"
+        )
+
+        self.assertEqual(exporter.network_dropped_packets(), 5)
+
+    @patch("exporter.run_cmd")
     def test_process_count_ignores_ps_header(self, run_cmd):
         run_cmd.return_value = "386\n"
 
