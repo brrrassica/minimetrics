@@ -10,7 +10,6 @@ import sys
 import logging
 import atexit
 import http.server
-import socketserver
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -40,6 +39,14 @@ DEFAULT_CONFIG = {
 # Global dictionary that holds the latest metric values
 metrics = {}
 metrics_lock = threading.Lock()
+# Unix timestamp of the last fully successful collect(); 0 until the first
+# success. Scrapes are served as stale (503) when this falls too far behind.
+last_success_ts = 0.0
+# Interval (seconds) the collector thread is currently using; used together
+# with MAX_STALE_INTERVALS to decide whether served data is stale.
+collection_interval = DEFAULT_CONFIG["interval"]
+# Number of collection intervals after which data is considered stale.
+MAX_STALE_INTERVALS = 3
 
 
 def get_metrics_snapshot() -> dict:
@@ -77,6 +84,32 @@ def load_config() -> dict:
         cfg["mode"] = "metal"
     if cfg["mode"] not in ("metal", "vm"):
         cfg["mode"] = "metal"
+    # Validate interval: must be a number > 0, otherwise time.sleep() would
+    # spin hot (0) or raise TypeError/ValueError every cycle.
+    interval = cfg["interval"]
+    if isinstance(interval, str):
+        try:
+            interval = float(interval)
+        except ValueError:
+            interval = None
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
+        logger.warning(f"Config interval must be a number > 0 ({cfg['interval']!r}), using default")
+        interval = DEFAULT_CONFIG["interval"]
+    cfg["interval"] = interval
+    # Validate port: must be an integer in 1-65535, otherwise the HTTP server
+    # would fail with a cryptic bind OSError after the collector already runs.
+    port = cfg["port"]
+    if isinstance(port, str):
+        try:
+            port = int(port)
+        except ValueError:
+            port = None
+    elif isinstance(port, float) and port.is_integer():
+        port = int(port)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        logger.warning(f"Config port must be an integer in 1-65535 ({cfg['port']!r}), using default")
+        port = DEFAULT_CONFIG["port"]
+    cfg["port"] = port
     logger.info(f"Final config mode: {cfg['mode']}, interval: {cfg['interval']}, port: {cfg['port']}")
     return cfg
 
@@ -432,7 +465,7 @@ def network_dropped_packets() -> int:
 
 def collect():
     logger.debug("Starting collect()")
-    global metrics
+    global metrics, last_success_ts
     try:
         cfg = load_config()
         mode = cfg["mode"]
@@ -444,8 +477,10 @@ def collect():
             "memory_usage_percent": memory_usage(),
         }
         rd, wr = disk_io()
-        new_metrics["disk_read_megabytes_total"] = rd
-        new_metrics["disk_write_megabytes_total"] = wr
+        # disk_io() returns instantaneous MB/s rates, so these are gauges
+        # (not _total counters, which Prometheus treats as monotonic).
+        new_metrics["disk_read_megabytes_per_second"] = rd
+        new_metrics["disk_write_megabytes_per_second"] = wr
         rx, tx = network_io()
         new_metrics["network_receive_megabytes_total"] = rx
         new_metrics["network_transmit_megabytes_total"] = tx
@@ -480,6 +515,7 @@ def collect():
         with metrics_lock:
             metrics.clear()
             metrics.update(new_metrics)
+            last_success_ts = time.time()
         logger.info(f"Metrics collected successfully: {len(new_metrics)} keys")
     except Exception as e:
         logger.error(f"Error in collect(): {e}", exc_info=True)
@@ -491,9 +527,11 @@ def collect():
 
 
 def collector_thread():
+    global collection_interval
     logger.info("Collector thread starting")
     cfg = load_config()
     interval = cfg["interval"]
+    collection_interval = interval
     logger.info(f"Collector thread running with interval {interval}s")
     while not _shutdown_event.is_set():
         try:
@@ -509,6 +547,10 @@ def collector_thread():
 # ---------------------------------------------------------------------------
 
 class MetricsHandler(http.server.BaseHTTPRequestHandler):
+    # Drop stalled clients instead of letting one hung connection block
+    # request handling indefinitely.
+    timeout = 30
+
     def do_GET(self):
         logger.debug(f"Handling GET request for path: {self.path}")
         try:
@@ -518,6 +560,21 @@ class MetricsHandler(http.server.BaseHTTPRequestHandler):
                 logger.warning(f"404 for path: {self.path}")
                 return
             snapshot = get_metrics_snapshot()
+            # Serve 503 instead of frozen last-good values when the collector
+            # has never succeeded or has been failing for several intervals.
+            now = time.time()
+            with metrics_lock:
+                last_success = last_success_ts
+                interval = collection_interval
+            if last_success == 0.0 or now - last_success > interval * MAX_STALE_INTERVALS:
+                logger.error(
+                    f"Serving 503 for /metrics: no fresh data "
+                    f"(last success ts={last_success}, now={now}, interval={interval})"
+                )
+                self.send_response(503)
+                self.end_headers()
+                return
+            snapshot["exporter_last_collection_timestamp"] = last_success
             lines = []
             for name, value in snapshot.items():
                 metric_type = "counter" if name.endswith("_total") else "gauge"
@@ -565,7 +622,10 @@ def start_http_server():
     
     try:
         # Create server without binding first, then set allow_reuse_address before binding
-        httpd = socketserver.TCPServer(("", port), MetricsHandler, bind_and_activate=False)
+        # ThreadingHTTPServer handles each connection in its own thread, so a
+        # single hung client cannot block other scrapes (and MetricsHandler's
+        # `timeout` drops stalled readers).
+        httpd = http.server.ThreadingHTTPServer(("", port), MetricsHandler, bind_and_activate=False)
         httpd.allow_reuse_address = True
         httpd.server_bind()
         httpd.server_activate()

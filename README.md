@@ -15,18 +15,21 @@ A minimal, self‑contained metrics exporter written in **Python 3** with a tin
 | `cpu_usage_percent` | Overall CPU usage percentage |
 | `memory_usage_percent` | Memory usage percentage |
 | `swap_usage_percent` | Swap usage percentage |
-| `disk_read_megabytes_total` | Total disk read megabytes per second |
-| `disk_write_megabytes_total` | Total disk write megabytes per second |
+| `disk_read_megabytes_per_second` | Disk read rate (megabytes per second) |
+| `disk_write_megabytes_per_second` | Disk write rate (megabytes per second) |
 | `network_receive_megabytes_total` | Total network received megabytes (cumulative) |
 | `network_transmit_megabytes_total` | Total network transmitted megabytes (cumulative) |
 | `network_dropped_packets_total` | Total dropped packets across all interfaces |
 | `process_count` | Number of processes |
 | `filesystem_usage_percent` | Aggregate filesystem usage percentage |
 | `filesystem_usage_percent_{device}` | Filesystem usage percentage per block device (e.g., `filesystem_usage_percent_dev_sda1`) |
+| `exporter_last_collection_timestamp` | Unix timestamp of the last fully successful collection |
 | `temperature_celsius` | Average temperature (metal only) |
 | `smart_health_status` | SMART health (1 = PASSED, 0 = FAILED, -1 = N/A) |
 
-Metrics ending in `_total` are exposed as **counters** (cumulative); all other metrics are exposed as **gauges**. Network and disk I/O metrics use megabytes for better readability. Per-device filesystem metrics are dynamically generated for block devices only (e.g., /dev/sda1), increasing cardinality slightly.
+Metrics ending in `_total` are exposed as **counters** (cumulative); all other metrics are exposed as **gauges**. Network metrics use megabytes for better readability; disk I/O rates are gauges (megabytes per second), not counters. Per-device filesystem metrics are dynamically generated for block devices only (e.g., /dev/sda1), increasing cardinality slightly.
+
+If the collector never completed a cycle, or has been failing for more than 3 collection intervals, `/metrics` responds with **503 Service Unavailable** instead of serving stale values.
 
 ## Installation
 ```bash
