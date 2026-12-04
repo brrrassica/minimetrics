@@ -12,11 +12,16 @@ import atexit
 import http.server
 
 logger = logging.getLogger(__name__)
+
+# Directory containing this script; used to anchor the log file (and CONFIG_PATH
+# below) next to the exporter rather than in the caller's working directory.
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('exporter.log'),
+        logging.FileHandler(os.path.join(SCRIPT_DIR, 'exporter.log')),
         logging.StreamHandler(sys.stdout)
     ]
 )
@@ -27,7 +32,7 @@ _http_server = None
 _shutdown_event = threading.Event()
 
 # Path to the JSON configuration file located next to this script
-CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.json")
+CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.json")
 
 # Default configuration values
 DEFAULT_CONFIG = {
