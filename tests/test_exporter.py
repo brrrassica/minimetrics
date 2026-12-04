@@ -1,5 +1,13 @@
 import io
+import http.server
+import json
+import os
+import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 from unittest.mock import patch
 
 import exporter
@@ -86,11 +94,15 @@ class MetricsStateTests(unittest.TestCase):
 
     def setUp(self):
         self.original_metrics = dict(exporter.metrics)
+        self.original_last_success_ts = exporter.last_success_ts
+        self.original_collection_interval = exporter.collection_interval
         exporter.metrics.clear()
 
     def tearDown(self):
         exporter.metrics.clear()
         exporter.metrics.update(self.original_metrics)
+        exporter.last_success_ts = self.original_last_success_ts
+        exporter.collection_interval = self.original_collection_interval
 
     def test_snapshot_is_detached_from_live_metrics(self):
         exporter.metrics["cpu_usage_percent"] = 1.0
@@ -114,6 +126,39 @@ class MetricsStateTests(unittest.TestCase):
         self.assertEqual(exporter.metrics["cpu_usage_percent"], 10.0)
         self.assertEqual(exporter.metrics["process_count"], 5)
 
+    def test_collect_exports_disk_rates_as_gauges(self):
+        with patch.multiple("exporter", **self.collector_patches()):
+            exporter.collect()
+
+        self.assertIn("disk_read_megabytes_per_second", exporter.metrics)
+        self.assertIn("disk_write_megabytes_per_second", exporter.metrics)
+        self.assertNotIn("disk_read_megabytes_total", exporter.metrics)
+        self.assertNotIn("disk_write_megabytes_total", exporter.metrics)
+        self.assertEqual(exporter.metrics["disk_read_megabytes_per_second"], 1.0)
+        self.assertEqual(exporter.metrics["disk_write_megabytes_per_second"], 2.0)
+
+    def test_collect_updates_last_success_timestamp(self):
+        before = time.time()
+
+        with patch.multiple("exporter", **self.collector_patches()):
+            exporter.collect()
+
+        self.assertGreaterEqual(exporter.last_success_ts, before)
+
+    def test_collect_failure_keeps_last_good_metrics_and_timestamp(self):
+        with patch.multiple("exporter", **self.collector_patches()):
+            exporter.collect()
+        last_good = dict(exporter.metrics)
+        last_ts = exporter.last_success_ts
+
+        with patch(
+            "exporter.load_config", side_effect=RuntimeError("corrupted config")
+        ):
+            exporter.collect()
+
+        self.assertEqual(exporter.metrics, last_good)
+        self.assertEqual(exporter.last_success_ts, last_ts)
+
     def test_collect_does_not_publish_partial_metrics(self):
         observed = {}
 
@@ -129,6 +174,7 @@ class MetricsStateTests(unittest.TestCase):
 
     def test_do_get_renders_metric_snapshot(self):
         exporter.metrics["cpu_usage_percent"] = 1.0
+        exporter.last_success_ts = time.time()
         handler = type(
             "Handler",
             (),
@@ -145,6 +191,105 @@ class MetricsStateTests(unittest.TestCase):
 
         self.assertEqual(handler.status, 200)
         self.assertIn(b"cpu_usage_percent 1.000", handler.wfile.getvalue())
+        self.assertIn(b"exporter_last_collection_timestamp", handler.wfile.getvalue())
+
+    def test_do_get_serves_503_before_first_successful_collection(self):
+        exporter.metrics["cpu_usage_percent"] = 1.0
+        exporter.last_success_ts = 0.0
+        handler = self._make_handler()
+
+        exporter.MetricsHandler.do_GET(handler)
+
+        self.assertEqual(handler.status, 503)
+        self.assertEqual(handler.wfile.getvalue(), b"")
+
+    def test_do_get_serves_503_when_collection_is_stale(self):
+        exporter.metrics["cpu_usage_percent"] = 1.0
+        exporter.last_success_ts = time.time() - (
+            exporter.collection_interval * exporter.MAX_STALE_INTERVALS + 60
+        )
+        handler = self._make_handler()
+
+        exporter.MetricsHandler.do_GET(handler)
+
+        self.assertEqual(handler.status, 503)
+        self.assertEqual(handler.wfile.getvalue(), b"")
+
+    def _make_handler(self):
+        return type(
+            "Handler",
+            (),
+            {
+                "path": "/metrics",
+                "wfile": io.BytesIO(),
+                "send_response": lambda self, code: setattr(self, "status", code),
+                "send_header": lambda self, key, value: None,
+                "end_headers": lambda self: None,
+            },
+        )()
+
+
+class LoadConfigValidationTests(unittest.TestCase):
+    """load_config() must coerce/validate interval and port like it does mode."""
+
+    def _load(self, config):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(config, f)
+            path = f.name
+        try:
+            with patch.object(exporter, "CONFIG_PATH", path):
+                return exporter.load_config()
+        finally:
+            os.unlink(path)
+
+    def test_invalid_interval_falls_back_to_default(self):
+        for bad in (0, -5, "15abc", None, True):
+            with self.subTest(interval=bad):
+                cfg = self._load({"interval": bad})
+                self.assertEqual(cfg["interval"], exporter.DEFAULT_CONFIG["interval"])
+
+    def test_valid_interval_values_are_kept(self):
+        self.assertEqual(self._load({"interval": 15})["interval"], 15)
+        self.assertEqual(self._load({"interval": "30"})["interval"], 30.0)
+        self.assertEqual(self._load({"interval": 2.5})["interval"], 2.5)
+
+    def test_invalid_port_falls_back_to_default(self):
+        for bad in (0, 99999, 65536, -1, "http", None, True):
+            with self.subTest(port=bad):
+                cfg = self._load({"port": bad})
+                self.assertEqual(cfg["port"], exporter.DEFAULT_CONFIG["port"])
+
+    def test_valid_port_values_are_coerced_or_kept(self):
+        self.assertEqual(self._load({"port": 9100})["port"], 9100)
+        self.assertEqual(self._load({"port": "9200"})["port"], 9200)
+        self.assertEqual(self._load({"port": 9300.0})["port"], 9300)
+
+
+class HTTPServerTests(unittest.TestCase):
+    def setUp(self):
+        self.original_last_success_ts = exporter.last_success_ts
+
+    def tearDown(self):
+        exporter.last_success_ts = self.original_last_success_ts
+
+    def test_metrics_handler_has_socket_timeout(self):
+        self.assertEqual(exporter.MetricsHandler.timeout, 30)
+
+    def test_scrape_returns_503_before_first_successful_collection(self):
+        exporter.last_success_ts = 0.0
+        httpd = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), exporter.MetricsHandler
+        )
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/metrics"
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(url)
+            self.assertEqual(ctx.exception.code, 503)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":
