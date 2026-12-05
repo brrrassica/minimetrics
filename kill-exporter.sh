@@ -2,7 +2,7 @@
 # Script to gracefully stop the metrics exporter daemon using the PID file
 # Requires sudo permissions to kill the process
 
-SCRIPT_DIR="$(pwd)"
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 PIDFILE="${SCRIPT_DIR}/exporter.pid"
 
 if [ ! -f "$PIDFILE" ]; then

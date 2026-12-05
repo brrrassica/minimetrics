@@ -7,7 +7,7 @@ sudo apt update
 sudo apt install -y smartmontools iotop lm-sensors
 
 # Resolve the directory of this script (handles symlinks)
-SCRIPT_DIR="$(pwd)"
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 PYTHON=${PYTHON:-python3}
 LOGFILE="${SCRIPT_DIR}/exporter.log"
 PIDFILE="${SCRIPT_DIR}/exporter.pid"
