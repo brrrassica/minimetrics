@@ -8,6 +8,7 @@ import time
 import signal
 import sys
 import logging
+from logging.handlers import RotatingFileHandler
 import atexit
 import http.server
 
@@ -21,7 +22,12 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler(os.path.join(SCRIPT_DIR, 'exporter.log')),
+        # Cap on-disk growth: 5 MB per file, 3 backups (~20 MB total).
+        RotatingFileHandler(
+            os.path.join(SCRIPT_DIR, 'exporter.log'),
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3
+        ),
         logging.StreamHandler(sys.stdout)
     ]
 )
@@ -66,12 +72,14 @@ def load_config() -> dict:
     It normalises the ``mode`` field to lower‑case and validates that it is either
     ``"metal"`` or ``"vm"`` – otherwise the default ``"metal"`` is used.
     """
-    logger.info("Loading config from %s", CONFIG_PATH)
+    # Called every collection cycle, so keep these at debug level to avoid
+    # flooding exporter.log.
+    logger.debug("Loading config from %s", CONFIG_PATH)
     try:
         cfg = {}
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-        logger.info(f"Loaded config: {cfg}")
+        logger.debug(f"Loaded config: {cfg}")
     except Exception as e:
         logger.warning(f"Config load failed ({e}), using defaults")
         # Missing file or malformed JSON – fall back to defaults
@@ -115,7 +123,7 @@ def load_config() -> dict:
         logger.warning(f"Config port must be an integer in 1-65535 ({cfg['port']!r}), using default")
         port = DEFAULT_CONFIG["port"]
     cfg["port"] = port
-    logger.info(f"Final config mode: {cfg['mode']}, interval: {cfg['interval']}, port: {cfg['port']}")
+    logger.debug(f"Final config mode: {cfg['mode']}, interval: {cfg['interval']}, port: {cfg['port']}")
     return cfg
 
 def run_cmd(command: str) -> str:
@@ -134,6 +142,29 @@ def run_cmd(command: str) -> str:
     except Exception as e:
         logger.warning(f"Command '{command}' failed: {e}")
         return ""
+
+def run_cmd_checked(command: str) -> tuple:
+    """Execute *command* and return ``(returncode, stdout)``.
+
+    Unlike :func:`run_cmd`, stdout is preserved when the command exits
+    non-zero (smartctl reports failing health with a non-zero exit status),
+    and ``None`` is returned as the returncode when the command could not
+    be run at all (missing, timed out, or failed to start).
+    """
+    logger.debug("Running command: %s", command)
+    try:
+        proc = subprocess.run(
+            command, shell=True, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30
+        )
+        logger.debug(f"Command '{command}' exited {proc.returncode}, output length: {len(proc.stdout)}")
+        return proc.returncode, proc.stdout
+    except subprocess.TimeoutExpired:
+        logger.error(f"Command '{command}' timed out after 30s")
+        return None, ""
+    except Exception as e:
+        logger.warning(f"Command '{command}' failed: {e}")
+        return None, ""
 
 # ---------------------------------------------------------------------------
 # Metric collection helpers (each returns a numeric value or a tuple of values)
@@ -373,31 +404,51 @@ def temperature() -> float:
 
 def smart_health() -> int:
     """Query all block devices with lsblk, check SMART health for each supported disk.
-    Returns 1 if all supported disks PASSED, 0 if any FAILED. Ignores unsupported disks.
-    Returns -1 only when collection fails or SMART is not applicable.
+    Returns 1 if all supported disks PASSED, 0 if any FAILED. Ignores disks where
+    smartctl explicitly reports SMART unavailable.
+    Returns -1 when collection fails, SMART is not applicable, or smartctl/lsblk
+    could not run (missing, timed out, or failed to query the device).
     """
     try:
         # Get list of disk names
         lsblk_out = run_cmd("lsblk -nd --output NAME")
         disks = [disk.strip() for disk in lsblk_out.splitlines() if disk.strip()]
+        # Virtual loop devices cannot be queried by smartctl and would look
+        # like failed checks, so they are excluded up front.
+        disks = [disk for disk in disks if not disk.startswith("loop")]
         if not disks:
-            logger.debug("No disks found")
-            return 1  # No disks, assume healthy
+            logger.warning("No disks found (lsblk produced no usable output)")
+            return -1
 
         for disk in disks:
             device = f"/dev/{disk}"
-            out = run_cmd(f"smartctl -a {device}")
-            
+            rc, out = run_cmd_checked(f"smartctl -a {device}")
+            lines = out.splitlines()
+
+            if not out.strip():
+                # smartctl is missing, timed out, or failed before printing
+                # anything: the health check could not run, so report unknown
+                # instead of a false PASSED.
+                logger.warning(f"smartctl produced no output for {device} (rc={rc}), health unknown")
+                return -1
+
             # Check if SMART is supported
-            supported = any("SMART support is:" in line and "Available" in line for line in out.splitlines())
-            
+            supported = any("SMART support is:" in line and "Available" in line for line in lines)
+            unavailable = any("SMART support is:" in line and "Unavailable" in line for line in lines)
+
             if not supported:
-                logger.debug(f"SMART not supported on {device}, ignoring")
-                continue
-            
+                # Only ignore the disk when smartctl itself reports SMART as
+                # unavailable; any other output (e.g. permission denied) means
+                # the check could not run.
+                if unavailable:
+                    logger.debug(f"SMART not supported on {device}, ignoring")
+                    continue
+                logger.warning(f"smartctl could not query {device} (rc={rc}), health unknown")
+                return -1
+
             # Check health
-            health_lines = [line for line in out.splitlines() if "SMART overall-health self-assessment test result" in line]
-            
+            health_lines = [line for line in lines if "SMART overall-health self-assessment test result" in line]
+
             if health_lines:
                 health_line = health_lines[0]
                 if "FAILED" in health_line:
@@ -595,7 +646,7 @@ class MetricsHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.end_headers()
             self.wfile.write(output)
-            logger.info(f"Served /metrics: {len(snapshot)} metrics, {len(output)} bytes")
+            logger.debug(f"Served /metrics: {len(snapshot)} metrics, {len(output)} bytes")
         except Exception as e:
             logger.error(f"Error serving /metrics: {e}", exc_info=True)
             self.send_response(500)
