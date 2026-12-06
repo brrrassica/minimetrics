@@ -74,6 +74,58 @@ class CommandOutputParsingTests(unittest.TestCase):
         run_cmd.assert_called_once_with("ps -e --no-headers | wc -l")
 
 
+class SmartHealthTests(unittest.TestCase):
+    """smart_health() must not report PASSED when smartctl cannot run."""
+
+    def _health(self, rc, out):
+        with patch("exporter.run_cmd", return_value="sda\n") as lsblk, \
+             patch("exporter.run_cmd_checked", return_value=(rc, out)) as smartctl:
+            result = exporter.smart_health()
+        return result, lsblk, smartctl
+
+    @patch("exporter.run_cmd", return_value="")
+    def test_no_disk_list_reports_unknown(self, run_cmd):
+        self.assertEqual(exporter.smart_health(), -1)
+
+    def test_smartctl_producing_no_output_reports_unknown(self):
+        # smartctl missing/timed out: rc None and empty stdout
+        result, _, smartctl = self._health(None, "")
+        self.assertEqual(result, -1)
+        smartctl.assert_called_once_with("smartctl -a /dev/sda")
+
+    def test_smartctl_permission_denied_reports_unknown(self):
+        # smartctl ran but could not query the device (no "SMART support is:" line)
+        out = (
+            "smartctl 7.2 2020-12-30 r5155\n"
+            "/dev/sda: Permission denied\n"
+        )
+        self.assertEqual(self._health(2, out)[0], -1)
+
+    def test_explicitly_unsupported_disk_is_ignored(self):
+        out = "SMART support is: Unavailable - Device lacks SMART capability\n"
+        self.assertEqual(self._health(0, out)[0], 1)
+
+    def test_failing_health_is_reported(self):
+        out = (
+            "SMART support is: Available - device has SMART capability\n"
+            "SMART overall-health self-assessment test result: FAILED!\n"
+        )
+        self.assertEqual(self._health(8, out)[0], 0)
+
+    def test_passing_health_returns_passed(self):
+        out = (
+            "SMART support is: Available - device has SMART capability\n"
+            "SMART overall-health self-assessment test result: PASSED\n"
+        )
+        self.assertEqual(self._health(0, out)[0], 1)
+
+    @patch("exporter.run_cmd_checked", return_value=(0, ""))
+    def test_loop_devices_are_skipped(self, run_cmd_checked):
+        with patch("exporter.run_cmd", return_value="loop0\nloop1\nsda\n"):
+            self.assertEqual(exporter.smart_health(), -1)
+        run_cmd_checked.assert_called_once_with("smartctl -a /dev/sda")
+
+
 class MetricsStateTests(unittest.TestCase):
     @staticmethod
     def collector_patches(**overrides):
