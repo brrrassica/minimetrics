@@ -22,7 +22,7 @@ A minimal, self‑contained metrics exporter written in **Python 3** with a tin
 | `network_dropped_packets_total` | Total dropped packets across all interfaces |
 | `process_count` | Number of processes |
 | `filesystem_usage_percent` | Aggregate filesystem usage percentage |
-| `filesystem_usage_percent_{device}` | Filesystem usage percentage per block device (e.g., `filesystem_usage_percent_dev_sda1`) |
+| `filesystem_usage_percent_{device}` | Filesystem usage percentage per block device, with the `/dev/` prefix dropped and other non-alphanumeric characters hex-escaped (e.g., `filesystem_usage_percent_sda1`) |
 | `exporter_last_collection_timestamp` | Unix timestamp of the last fully successful collection |
 | `temperature_celsius` | Average temperature (metal only) |
 | `smart_health_status` | SMART health (1 = PASSED, 0 = FAILED, -1 = N/A) |
