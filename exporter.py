@@ -317,28 +317,78 @@ def process_count() -> int:
         return 0
 
 
+# Filesystem types that are pseudo filesystems (or read-only image mounts)
+# rather than real block-device storage; matched against df's Type column.
+PSEUDO_FILESYSTEM_TYPES = frozenset(
+    ("tmpfs", "devtmpfs", "ramfs", "squashfs", "overlay", "iso9660")
+)
+
+
+def _is_block_filesystem(device: str, fstype: str) -> bool:
+    """Return True for real block-device filesystems worth tracking.
+
+    Filtering uses the filesystem *type* (df's Type column), not substrings of
+    the device name: e.g. ``/dev/loop0`` usually carries a squashfs snap mount
+    whose name contains none of the type substrings and would otherwise be
+    exported as 100% used, skewing the aggregate. Loop and ram devices are
+    also excluded explicitly.
+    """
+    return (
+        device.startswith('/dev/')
+        and fstype not in PSEUDO_FILESYSTEM_TYPES
+        and not device.startswith('/dev/loop')
+        and not device.startswith('/dev/ram')
+    )
+
+
+def _block_filesystem_stats() -> list:
+    """Run ``df -B1 -T`` and return (device, fstype, total, used) tuples.
+
+    GNU df wraps device names longer than the Filesystem column onto their own
+    line (common for ``/dev/mapper/...`` LVM paths): the name appears alone on
+    one line and the remaining fields on the next. Such continuation lines are
+    joined before parsing so those filesystems aren't silently dropped.
+    """
+    stats = []
+    pending_device = None
+    for line in run_cmd("df -B1 -T").splitlines():
+        if line.startswith("Filesystem"):
+            pending_device = None
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+        if len(parts) == 1:
+            # Device name wrapped onto its own line; stats follow on the next.
+            pending_device = parts[0]
+            continue
+        if pending_device is not None:
+            if len(parts) == 6:
+                parts = [pending_device] + parts
+            pending_device = None
+        if len(parts) != 7:
+            continue
+        device, fstype = parts[0], parts[1]
+        try:
+            total = int(parts[2])
+            used = int(parts[3])
+        except Exception as e:
+            logger.debug(f"Filesystem parse error for {device}: {e}")
+            continue
+        if _is_block_filesystem(device, fstype):
+            stats.append((device, fstype, total, used))
+    return stats
+
+
 def filesystem_usage() -> float:
-    """Aggregate filesystem usage from ``df -B1`` (bytes) and return the overall % used.
+    """Aggregate filesystem usage from ``df -B1 -T`` (bytes) and return the overall % used.
     """
     try:
-        out = run_cmd("df -B1")
         total = 0
         used = 0
-        for line in out.splitlines():
-            if line.startswith("Filesystem"):
-                continue
-            parts = line.split()
-            if len(parts) >= 6:
-                device = parts[0]
-                # Restrict to real block devices (same filter as per-device
-                # breakdown) so pseudo filesystems aren't double-counted.
-                if device.startswith('/dev/') and not any(x in device for x in ['tmpfs', 'devtmpfs', 'squashfs']):
-                    try:
-                        total += int(parts[1])
-                        used += int(parts[2])
-                    except Exception as e:
-                        logger.debug(f"Filesystem aggregate parse error: {e}")
-                        pass
+        for _device, _fstype, fs_total, fs_used in _block_filesystem_stats():
+            total += fs_total
+            used += fs_used
         percent = (used / total) * 100.0 if total else 0.0
         logger.debug(f"Aggregate filesystem: {percent}% used ({used}/{total} bytes)")
         return percent
@@ -348,29 +398,12 @@ def filesystem_usage() -> float:
 
 
 def per_device_filesystem_usage() -> dict:
-    """Parse ``df -B1`` and return a dict mapping device names to usage percent for block devices."""
+    """Parse ``df -B1 -T`` and return a dict mapping device names to usage percent for block devices."""
     try:
-        out = run_cmd("df -B1")
         usage = {}
-        block_devices = 0
-        for line in out.splitlines():
-            if line.startswith("Filesystem"):
-                continue
-            parts = line.split()
-            if len(parts) >= 6:
-                device = parts[0]
-                # Filter for block devices (e.g., /dev/sd*, not tmpfs, etc.)
-                if device.startswith('/dev/') and not any(x in device for x in ['tmpfs', 'devtmpfs', 'squashfs']):
-                    try:
-                        total = int(parts[1])
-                        used = int(parts[2])
-                        percent = (used / total) * 100.0 if total else 0.0
-                        usage[device] = percent
-                        block_devices += 1
-                    except Exception as e:
-                        logger.debug(f"Per-device parse error for {device}: {e}")
-                        pass
-        logger.debug(f"Per-device filesystem: {block_devices} block devices tracked")
+        for device, _fstype, total, used in _block_filesystem_stats():
+            usage[device] = (used / total) * 100.0 if total else 0.0
+        logger.debug(f"Per-device filesystem: {len(usage)} block devices tracked")
         return usage
     except Exception as e:
         logger.error(f"Per-device filesystem collection failed: {e}")
@@ -519,6 +552,26 @@ def network_dropped_packets() -> int:
 # Collector loop – runs every *interval* seconds and populates the global *metrics*
 # ---------------------------------------------------------------------------
 
+def sanitize_device_name(device: str) -> str:
+    """Reversibly encode *device* for use in a per-device metric name.
+
+    The ``/dev/`` prefix is dropped and every remaining non-alphanumeric
+    character (including ``/`` and ``_``) is escaped as ``_`` followed by the
+    two-digit hex code of its UTF-8 byte. The mapping is injective, so
+    distinct devices such as ``/dev/foo-bar`` and ``/dev/foo_bar`` — which
+    both collapsed to ``dev_foo_bar`` before — always yield distinct metric
+    keys, and the original device name can be recovered from the metric name.
+    """
+    name = device[len('/dev/'):] if device.startswith('/dev/') else device.lstrip('/')
+    encoded = []
+    for char in name:
+        if ('a' <= char <= 'z') or ('A' <= char <= 'Z') or ('0' <= char <= '9'):
+            encoded.append(char)
+        else:
+            encoded.extend(f"_{byte:02X}" for byte in char.encode("utf-8"))
+    return ''.join(encoded)
+
+
 def collect():
     logger.debug("Starting collect()")
     global metrics, last_success_ts
@@ -546,15 +599,10 @@ def collect():
         # Per-device filesystem usage metrics
         device_usage = per_device_filesystem_usage()
         for device, percent in device_usage.items():
-            # Sanitize device name for metric key - Prometheus compatible
-            # Remove leading /dev/ prefix and replace remaining / with single underscore
-            sanitized = device.lstrip('/').replace('/', '_')
-            # Replace any remaining non-alphanumeric characters (except underscore) with underscore
-            sanitized = ''.join(c if c.isalnum() or c == '_' else '_' for c in sanitized)
-            # Collapse multiple underscores into single underscore
-            while '__' in sanitized:
-                sanitized = sanitized.replace('__', '_')
-            metric_name = f"filesystem_usage_percent_{sanitized}"
+            # Sanitize device name for metric key - Prometheus compatible.
+            # The encoding is reversible/injective so distinct devices never
+            # collide into the same key (see sanitize_device_name()).
+            metric_name = f"filesystem_usage_percent_{sanitize_device_name(device)}"
             new_metrics[metric_name] = percent
         # Swap usage percent
         new_metrics["swap_usage_percent"] = swap_usage_percent()

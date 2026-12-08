@@ -73,6 +73,69 @@ class CommandOutputParsingTests(unittest.TestCase):
         self.assertEqual(exporter.process_count(), 386)
         run_cmd.assert_called_once_with("ps -e --no-headers | wc -l")
 
+    DF_HEADER = "Filesystem Type 1B-blocks Used Available Use% Mounted on"
+
+    @patch("exporter.run_cmd")
+    def test_df_wrapped_long_device_name_is_joined(self, run_cmd):
+        # GNU df wraps device names longer than the Filesystem column onto
+        # their own line; the stats follow on the next line.
+        run_cmd.return_value = (
+            self.DF_HEADER + "\n"
+            "/dev/mapper/vg--very--long--name\n"
+            "           ext4 100000 25000 75000 25% /\n"
+            "/dev/sda1 ext4 200000 50000 150000 25% /boot\n"
+        )
+
+        usage = exporter.per_device_filesystem_usage()
+        self.assertEqual(
+            usage,
+            {"/dev/mapper/vg--very--long--name": 25.0, "/dev/sda1": 25.0},
+        )
+        self.assertAlmostEqual(exporter.filesystem_usage(), 25.0)
+
+    @patch("exporter.run_cmd")
+    def test_df_filters_pseudo_filesystems_by_type_not_device_name(self, run_cmd):
+        # /dev/loop0's name contains no pseudo-fs substring but its squashfs
+        # type marks it as a read-only snap mount that must not be counted.
+        run_cmd.return_value = (
+            self.DF_HEADER + "\n"
+            "/dev/loop0 squashfs 40000 40000 0 100% /snap/core20\n"
+            "tmpfs tmpfs 100000 0 100000 0% /run\n"
+            "overlay overlay 100000 50000 50000 50% /var/lib/docker/overlay2/x/merged\n"
+            "/dev/sdb1 ext4 100000 10000 90000 10% /data\n"
+        )
+
+        self.assertEqual(exporter.per_device_filesystem_usage(), {"/dev/sdb1": 10.0})
+        self.assertAlmostEqual(exporter.filesystem_usage(), 10.0)
+
+    def test_sanitize_device_name_is_reversible_and_injective(self):
+        cases = {
+            "/dev/sda1": "sda1",
+            "/dev/foo-bar": "foo_2Dbar",
+            "/dev/foo_bar": "foo_5Fbar",
+            "/dev/mapper/vg--lv": "mapper_2Fvg_2D_2Dlv",
+            "/dev/mapper/vg-lv": "mapper_2Fvg_2Dlv",
+        }
+        for device, encoded in cases.items():
+            self.assertEqual(exporter.sanitize_device_name(device), encoded)
+
+        def decode(name):
+            raw = bytearray()
+            i = 0
+            while i < len(name):
+                if name[i] == "_":
+                    raw.append(int(name[i + 1:i + 3], 16))
+                    i += 3
+                else:
+                    raw.extend(name[i].encode())
+                    i += 1
+            return raw.decode("utf-8")
+
+        for device, encoded in cases.items():
+            # The /dev/ prefix is dropped by design before encoding.
+            self.assertEqual(decode(encoded), device[len('/dev/'):])
+        self.assertEqual(len(set(cases.values())), len(cases))
+
 
 class SmartHealthTests(unittest.TestCase):
     """smart_health() must not report PASSED when smartctl cannot run."""
@@ -174,9 +237,25 @@ class MetricsStateTests(unittest.TestCase):
             exporter.collect()
 
         self.assertNotIn("filesystem_usage_percent_dev_sda9", exporter.metrics)
-        self.assertEqual(exporter.metrics["filesystem_usage_percent_dev_sda1"], 50.0)
+        self.assertEqual(exporter.metrics["filesystem_usage_percent_sda1"], 50.0)
         self.assertEqual(exporter.metrics["cpu_usage_percent"], 10.0)
         self.assertEqual(exporter.metrics["process_count"], 5)
+
+    def test_collect_keeps_colliding_device_names_distinct(self):
+        # /dev/foo-bar and /dev/foo_bar both collapsed to dev_foo_bar before;
+        # the reversible encoding must keep them as separate metric keys.
+        patches = self.collector_patches(
+            per_device_filesystem_usage=lambda: {
+                "/dev/foo-bar": 10.0,
+                "/dev/foo_bar": 20.0,
+            }
+        )
+
+        with patch.multiple("exporter", **patches):
+            exporter.collect()
+
+        self.assertEqual(exporter.metrics["filesystem_usage_percent_foo_2Dbar"], 10.0)
+        self.assertEqual(exporter.metrics["filesystem_usage_percent_foo_5Fbar"], 20.0)
 
     def test_collect_exports_disk_rates_as_gauges(self):
         with patch.multiple("exporter", **self.collector_patches()):
