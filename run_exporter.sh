@@ -8,13 +8,17 @@ sudo apt install -y smartmontools iotop lm-sensors
 
 # Resolve the directory of this script (handles symlinks)
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "${SCRIPT_DIR}/pidfile.sh"
 PYTHON=${PYTHON:-python3}
 PIDFILE="${SCRIPT_DIR}/exporter.pid"
 
 # If a PID file exists and the process is still running, do not start another instance
 if [ -f "$PIDFILE" ]; then
-    if kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-        echo "Exporter already running with PID $(cat "$PIDFILE")"
+    if ! PID=$(read_valid_pid "$PIDFILE"); then
+        echo "Invalid PID file contents; treating as stale."
+        rm -f "$PIDFILE"
+    elif kill -0 "$PID" 2>/dev/null; then
+        echo "Exporter already running with PID $PID"
         exit 0
     else
         # Stale PID file – remove it

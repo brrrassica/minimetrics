@@ -1,0 +1,126 @@
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class PidFileValidationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        for name in ("pidfile.sh", "kill-exporter.sh", "run_exporter.sh"):
+            shutil.copy2(REPO_ROOT / name, self.dir / name)
+        self.pidfile = self.dir / "exporter.pid"
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        self._write_stub("sudo", '#!/usr/bin/env bash\nexec "$@"\n')
+        self._write_stub("apt", "#!/usr/bin/env bash\nexit 0\n")
+        self._write_stub("sleep", "#!/usr/bin/env bash\nexit 0\n")
+        self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
+
+    def _write_stub(self, name, content):
+        path = self.bin / name
+        path.write_text(content)
+        path.chmod(0o755)
+
+    def _start_sleep(self):
+        process = subprocess.Popen(["sleep", "30"])
+
+        def stop():
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+        self.addCleanup(stop)
+        return process
+
+    def _read_valid_pid(self, contents=None, path=None):
+        if path is None:
+            path = self.pidfile
+            if contents is not None:
+                path.write_text(contents)
+        return subprocess.run(
+            ["bash", "-c", 'source "$1"; read_valid_pid "$2"', "bash",
+             str(self.dir / "pidfile.sh"), str(path)],
+            capture_output=True, text=True,
+        )
+
+    def test_accepts_single_positive_integer(self):
+        result = self._read_valid_pid("42\n")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "42")
+
+    def test_rejects_missing_empty_and_malformed_pid_files(self):
+        self.assertNotEqual(self._read_valid_pid(path=self.pidfile).returncode, 0)
+        for contents in ("", "0", "1", "-1", "12 34", "abc",
+                         "99999999999999999999"):
+            with self.subTest(contents=contents):
+                self.assertNotEqual(
+                    self._read_valid_pid(contents).returncode, 0
+                )
+
+    def test_kill_script_refuses_invalid_pid_without_signaling(self):
+        marker = self.dir / "sudo-called"
+        self._write_stub(
+            "sudo", f'#!/usr/bin/env bash\ntouch "{marker}"\nexit 0\n'
+        )
+        self.pidfile.write_text("0\n")
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "kill-exporter.sh")],
+            capture_output=True, text=True, env=self.env,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.pidfile.exists())
+
+    def test_kill_script_signals_valid_running_pid(self):
+        process = self._start_sleep()
+        self.pidfile.write_text(f"{process.pid}\n")
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "kill-exporter.sh")],
+            capture_output=True, text=True, env=self.env, timeout=10,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        process.wait(timeout=5)
+        self.assertFalse(self.pidfile.exists())
+
+    def test_run_script_treats_invalid_pid_as_stale_and_starts(self):
+        self.pidfile.write_text("0\n")
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "run_exporter.sh")],
+            capture_output=True, text=True, timeout=10,
+            env=dict(self.env, PYTHON="/bin/true"),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Invalid PID file contents", result.stdout)
+        self.assertIn("Exporter started", result.stdout)
+
+    def test_run_script_does_not_start_when_pid_is_running(self):
+        process = self._start_sleep()
+        self.pidfile.write_text(f"{process.pid}\n")
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "run_exporter.sh")],
+            capture_output=True, text=True, timeout=10,
+            env=dict(self.env, PYTHON="/bin/true"),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Exporter already running with PID {process.pid}",
+                      result.stdout)
+        self.assertEqual(self.pidfile.read_text().strip(), str(process.pid))
+
+
+if __name__ == "__main__":
+    unittest.main()

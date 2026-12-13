@@ -4,13 +4,18 @@
 
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 PIDFILE="${SCRIPT_DIR}/exporter.pid"
+source "${SCRIPT_DIR}/pidfile.sh"
 
 if [ ! -f "$PIDFILE" ]; then
     echo "No PID file found at $PIDFILE. Exporter may not be running."
     exit 1
 fi
 
-PID=$(cat "$PIDFILE")
+if ! PID=$(read_valid_pid "$PIDFILE"); then
+    echo "Invalid PID file contents at $PIDFILE. Removing it." >&2
+    rm -f "$PIDFILE"
+    exit 1
+fi
 
 # Check if the PID is still running
 if ! kill -0 "$PID" 2>/dev/null; then
