@@ -219,6 +219,10 @@ class SmartHealthTests(unittest.TestCase):
         out = "SMART overall-health self-assessment test result: FAILED!\n"
         self.assertEqual(self._health(4, out)[0], 0)
 
+    def test_unrecognized_health_result_reports_na(self):
+        out = "SMART overall-health self-assessment test result: UNKNOWN!\n"
+        self.assertEqual(self._health(0, out)[0], -1)
+
     def test_available_smart_without_health_line_reports_unknown(self):
         out = "SMART support is: Available - device has SMART capability\n"
         self.assertEqual(self._health(0, out)[0], -1)

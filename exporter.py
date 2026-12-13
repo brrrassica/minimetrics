@@ -495,10 +495,15 @@ def smart_health() -> int:
             health_lines = [line for line in lines if "SMART overall-health self-assessment test result" in line]
 
             if health_lines:
-                verified += 1
-                if "FAILED" in health_lines[0]:
+                health = health_lines[0]
+                if "FAILED" in health:
                     logger.warning(f"SMART health: FAILED on {device}")
                     return 0
+                if "PASSED" not in health:
+                    # An unrecognized result (e.g. UNKNOWN) is not a pass.
+                    logger.warning(f"SMART health: unknown result on {device}: {health}")
+                    return -1
+                verified += 1
                 logger.debug(f"SMART health: PASSED on {device}")
                 continue
 
