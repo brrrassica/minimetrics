@@ -65,6 +65,18 @@ def get_metrics_snapshot() -> dict:
     with metrics_lock:
         return dict(metrics)
 
+def get_snapshot_and_freshness() -> tuple:
+    """Return ``(metrics copy, last_success_ts, collection_interval)`` atomically.
+
+    collect() publishes the metrics, the success timestamp and the interval
+    under one lock, so a scrape must read all three under one lock too.
+    Reading them separately could pair an older snapshot with a newer
+    timestamp, stamping one-interval-old values as just-collected and
+    defeating the staleness gate.
+    """
+    with metrics_lock:
+        return dict(metrics), last_success_ts, collection_interval
+
 def load_config() -> dict:
     """Load configuration from *config.json*.
 
@@ -188,10 +200,10 @@ def cpu_usage() -> float:
                     return 100.0 - idle
                 logger.debug("No idle value found on CPU line: %s", line)
         logger.warning("No CPU line found in top output")
-        return 0.0
+        return float("nan")
     except Exception as e:
         logger.error(f"CPU usage collection failed: {e}")
-        return 0.0
+        return float("nan")
 
 
 def memory_usage() -> float:
@@ -212,10 +224,10 @@ def memory_usage() -> float:
                     logger.debug(f"Memory parse error: {e}")
                     continue
         logger.warning("No Mem line found in free output")
-        return 0.0
+        return float("nan")
     except Exception as e:
         logger.error(f"Memory usage collection failed: {e}")
-        return 0.0
+        return float("nan")
 
 
 IOTOP_UNIT_MULTIPLIERS = {
@@ -249,8 +261,8 @@ def disk_io() -> tuple:
     """
     try:
         out = run_cmd("iotop -b -n1 -qqq")
-        read = 0.0
-        write = 0.0
+        read = None
+        write = None
         for line in out.splitlines():
             if "Total DISK READ:" in line:
                 rate = parse_iotop_rate(line, "Total DISK READ:")
@@ -264,14 +276,17 @@ def disk_io() -> tuple:
                     logger.warning("Could not parse disk write rate: %s", line)
                 else:
                     write = rate
-        # Convert bytes per second to megabytes per second
-        read_mb = read / (1024 * 1024)
-        write_mb = write / (1024 * 1024)
+        # Convert bytes per second to megabytes per second. NaN marks a rate
+        # that could not be collected (iotop missing/timed out, or output
+        # without a parseable Total line) instead of a fake 0 that would be
+        # indistinguishable from an idle disk.
+        read_mb = read / (1024 * 1024) if read is not None else float("nan")
+        write_mb = write / (1024 * 1024) if write is not None else float("nan")
         logger.debug(f"Disk I/O: read {read_mb} MB/s, write {write_mb} MB/s")
         return read_mb, write_mb
     except Exception as e:
         logger.error(f"Disk I/O collection failed: {e}")
-        return 0.0, 0.0
+        return float("nan"), float("nan")
 
 
 def network_io() -> tuple:
@@ -295,13 +310,18 @@ def network_io() -> tuple:
                         logger.debug(f"Network parse error for line: {e}")
                         pass
         # Convert bytes to megabytes
+        if interfaces == 0:
+            # Nothing parsed (e.g. /proc/net/dev missing or unreadable), so
+            # there is no real value to export; 0.0 would fake zero traffic.
+            logger.warning("No usable interfaces found in /proc/net/dev")
+            return float("nan"), float("nan")
         recv_mb = recv / (1024 * 1024)
         trans_mb = trans / (1024 * 1024)
         logger.debug(f"Network I/O: {interfaces} interfaces, recv {recv_mb} MB, trans {trans_mb} MB")
         return recv_mb, trans_mb
     except Exception as e:
         logger.error(f"Network I/O collection failed: {e}")
-        return 0.0, 0.0
+        return float("nan"), float("nan")
 
 
 def process_count() -> int:
@@ -405,12 +425,12 @@ def filesystem_usage(stats: list | None = None) -> float:
         for _device, _fstype, fs_total, fs_used in stats:
             total += fs_total
             used += fs_used
-        percent = (used / total) * 100.0 if total else 0.0
+        percent = (used / total) * 100.0 if total else float("nan")
         logger.debug(f"Aggregate filesystem: {percent}% used ({used}/{total} bytes)")
         return percent
     except Exception as e:
         logger.error(f"Filesystem usage collection failed: {e}")
-        return 0.0
+        return float("nan")
 
 
 def per_device_filesystem_usage(stats: list | None = None) -> dict:
@@ -449,12 +469,15 @@ def temperature() -> float:
                 except Exception as e:
                     logger.debug(f"Temperature parse error: {e}")
                     pass
-        avg = sum(temps) / len(temps) if temps else 0.0
+        if not temps:
+            logger.warning("No temperature readings found in sensors output")
+            return float("nan")
+        avg = sum(temps) / len(temps)
         logger.debug(f"Temperature: {len(temps)} sensors, avg {avg}°C")
         return avg
     except Exception as e:
         logger.error(f"Temperature collection failed: {e}")
-        return 0.0
+        return float("nan")
 
 
 def smart_health() -> int:
@@ -553,13 +576,13 @@ def swap_usage_percent() -> float:
                     logger.debug(f"Swap parse error: {e}")
                     continue
         logger.warning("No Swap line found in free output")
-        return 0.0
+        return float("nan")
     except Exception as e:
         logger.error(f"Swap usage collection failed: {e}")
-        return 0.0
+        return float("nan")
 
 
-def network_dropped_packets() -> int:
+def network_dropped_packets():
     """Read ``/proc/net/dev`` and sum dropped packets across all interfaces."""
     try:
         out = run_cmd("cat /proc/net/dev")
@@ -578,11 +601,16 @@ def network_dropped_packets() -> int:
                     except Exception as e:
                         logger.debug(f"Dropped packets parse error: {e}")
                         pass
+        if interfaces == 0:
+            # Nothing parsed (e.g. /proc/net/dev missing or unreadable), so
+            # there is no real value to export; 0 would fake zero drops.
+            logger.warning("No usable interfaces found in /proc/net/dev")
+            return float("nan")
         logger.debug(f"Network dropped packets: {dropped} across {interfaces} interfaces")
         return dropped
     except Exception as e:
         logger.error(f"Network dropped packets collection failed: {e}")
-        return 0
+        return float("nan")
 # ---------------------------------------------------------------------------
 # Collector loop – runs every *interval* seconds and populates the global *metrics*
 # ---------------------------------------------------------------------------
@@ -609,10 +637,14 @@ def sanitize_device_name(device: str) -> str:
 
 def collect():
     logger.debug("Starting collect()")
-    global metrics, last_success_ts
+    global metrics, last_success_ts, collection_interval
     try:
         cfg = load_config()
         mode = cfg["mode"]
+        # collect() re-reads config.json every cycle (so mode hot-reloads);
+        # pick up interval edits each cycle too instead of sleeping on the
+        # value cached at thread startup.
+        interval = cfg["interval"]
         logger.debug(f"Collecting metrics in mode: {mode}")
         # Build a complete set off to the side so scrapers never observe
         # partially collected values.
@@ -659,14 +691,21 @@ def collect():
             metrics.clear()
             metrics.update(new_metrics)
             last_success_ts = time.time()
+            # Publish the interval actually used so the staleness gate
+            # denominates MAX_STALE_INTERVALS against the live config value.
+            collection_interval = interval
         logger.info(f"Metrics collected successfully: {len(new_metrics)} keys")
+        return interval
     except Exception as e:
+        # Keep last good metrics; a collection failure must not wipe them or
+        # advance the freshness timestamp.
         logger.error(f"Error in collect(): {e}", exc_info=True)
         # Ensure metrics dict is not corrupted
         with metrics_lock:
             if not isinstance(metrics, dict):
                 metrics = {}
                 logger.error("Metrics dict corrupted, reset to empty")
+        return None
 
 
 def collector_thread():
@@ -678,7 +717,10 @@ def collector_thread():
     logger.info(f"Collector thread running with interval {interval}s")
     while not _shutdown_event.is_set():
         try:
-            collect()
+            # collect() returns the interval it loaded from config (or None
+            # on failure), so an interval edit takes effect on the next
+            # cycle instead of only after a restart.
+            interval = collect() or interval
             time.sleep(interval)
         except Exception as e:
             logger.error(f"Collector thread error: {e}", exc_info=True)
@@ -702,13 +744,10 @@ class MetricsHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 logger.warning(f"404 for path: {self.path}")
                 return
-            snapshot = get_metrics_snapshot()
+            snapshot, last_success, interval = get_snapshot_and_freshness()
             # Serve 503 instead of frozen last-good values when the collector
             # has never succeeded or has been failing for several intervals.
             now = time.time()
-            with metrics_lock:
-                last_success = last_success_ts
-                interval = collection_interval
             if last_success == 0.0 or now - last_success > interval * MAX_STALE_INTERVALS:
                 logger.error(
                     f"Serving 503 for /metrics: no fresh data "

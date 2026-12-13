@@ -1,6 +1,7 @@
 import io
 import http.server
 import json
+import math
 import os
 import tempfile
 import threading
@@ -252,7 +253,7 @@ class MetricsStateTests(unittest.TestCase):
     @staticmethod
     def collector_patches(**overrides):
         patches = {
-            "load_config": lambda: {"mode": "vm"},
+            "load_config": lambda: {"mode": "vm", "interval": 15},
             "cpu_usage": lambda: 10.0,
             "memory_usage": lambda: 20.0,
             "disk_io": lambda: (1.0, 2.0),
@@ -284,6 +285,30 @@ class MetricsStateTests(unittest.TestCase):
         exporter.metrics["memory_usage_percent"] = 2.0
 
         self.assertEqual(snapshot, {"cpu_usage_percent": 1.0})
+
+    def test_get_snapshot_and_freshness_reads_all_three_atomically(self):
+        exporter.metrics["cpu_usage_percent"] = 3.0
+        exporter.last_success_ts = 123.0
+        exporter.collection_interval = 7.0
+
+        snapshot, last_success, interval = exporter.get_snapshot_and_freshness()
+
+        self.assertEqual(snapshot, {"cpu_usage_percent": 3.0})
+        self.assertEqual(last_success, 123.0)
+        self.assertEqual(interval, 7.0)
+
+    def test_collect_returns_and_publishes_loaded_interval(self):
+        patches = self.collector_patches(load_config=lambda: {"mode": "vm", "interval": 42})
+
+        with patch.multiple("exporter", **patches):
+            result = exporter.collect()
+
+        self.assertEqual(result, 42)
+        self.assertEqual(exporter.collection_interval, 42)
+
+    def test_collect_failure_returns_no_interval(self):
+        with patch("exporter.load_config", side_effect=RuntimeError("corrupted config")):
+            self.assertIsNone(exporter.collect())
 
     def test_collect_publishes_complete_metrics_and_prunes_stale_devices(self):
         patches = self.collector_patches(
@@ -500,6 +525,71 @@ class HTTPServerTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class FailureSentinelTests(unittest.TestCase):
+    """Failed collection must export NaN (or be omitted), never a fake 0.0.
+
+    A missing/timed-out command or unparseable output otherwise produces
+    healthy-looking zero values indistinguishable from an idle machine.
+    """
+
+    @patch("exporter.run_cmd", return_value="")
+    def test_cpu_usage_nan_when_top_unavailable(self, _run_cmd):
+        self.assertTrue(math.isnan(exporter.cpu_usage()))
+
+    @patch("exporter.run_cmd", return_value="")
+    def test_memory_usage_nan_when_free_unavailable(self, _run_cmd):
+        self.assertTrue(math.isnan(exporter.memory_usage()))
+
+    @patch("exporter.run_cmd", return_value="")
+    def test_swap_usage_nan_when_free_unavailable(self, _run_cmd):
+        self.assertTrue(math.isnan(exporter.swap_usage_percent()))
+
+    @patch("exporter.run_cmd", return_value="")
+    def test_temperature_nan_when_sensors_unavailable(self, _run_cmd):
+        self.assertTrue(math.isnan(exporter.temperature()))
+
+    @patch("exporter.run_cmd", return_value="")
+    def test_disk_io_nan_when_iotop_unavailable(self, _run_cmd):
+        read, write = exporter.disk_io()
+        self.assertTrue(math.isnan(read))
+        self.assertTrue(math.isnan(write))
+
+    @patch("exporter.run_cmd", return_value="")
+    def test_network_io_nan_when_proc_net_dev_unavailable(self, _run_cmd):
+        recv, trans = exporter.network_io()
+        self.assertTrue(math.isnan(recv))
+        self.assertTrue(math.isnan(trans))
+
+    @patch("exporter.run_cmd", return_value="")
+    def test_network_dropped_packets_nan_when_proc_net_dev_unavailable(self, _run_cmd):
+        self.assertTrue(math.isnan(exporter.network_dropped_packets()))
+
+    def test_filesystem_usage_nan_when_collection_raises(self):
+        with patch("exporter._block_filesystem_stats", side_effect=OSError("df failed")):
+            self.assertTrue(math.isnan(exporter.filesystem_usage()))
+
+    @patch("exporter.run_cmd", return_value="")
+    def test_do_get_renders_nan_for_failed_collection(self, _run_cmd):
+        exporter.metrics["cpu_usage_percent"] = exporter.cpu_usage()
+        exporter.last_success_ts = time.time()
+        handler = type(
+            "Handler",
+            (),
+            {
+                "path": "/metrics",
+                "wfile": io.BytesIO(),
+                "send_response": lambda self, code: setattr(self, "status", code),
+                "send_header": lambda self, key, value: None,
+                "end_headers": lambda self: None,
+            },
+        )()
+
+        exporter.MetricsHandler.do_GET(handler)
+
+        self.assertEqual(handler.status, 200)
+        self.assertIn(b"cpu_usage_percent nan", handler.wfile.getvalue())
 
 
 if __name__ == "__main__":

@@ -29,6 +29,8 @@ A minimal, self‑contained metrics exporter written in **Python 3** with a tin
 
 Metrics ending in `_total` are exposed as **counters** (cumulative); all other metrics are exposed as **gauges**. Network metrics use megabytes for better readability; disk I/O rates are gauges (megabytes per second), not counters. Per-device filesystem metrics are dynamically generated for block devices only (e.g., /dev/sda1), increasing cardinality slightly.
 
+Failed collections are never exported as a fake `0`: when the underlying command is missing, times out, or prints unparseable output, the affected metric is exported as **`NaN`** (rendered as `nan` in the exposition, e.g. `cpu_usage_percent nan`) or omitted entirely — `process_count` and per-device filesystem metrics are omitted, and `smart_health_status` reports `-1` (N/A). Alerting rules can treat `NaN` as "not currently measurable".
+
 If the collector never completed a cycle, or has been failing for more than 3 collection intervals, `/metrics` responds with **503 Service Unavailable** instead of serving stale values.
 
 ## Installation
