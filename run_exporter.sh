@@ -8,6 +8,11 @@ sudo apt install -y smartmontools iotop lm-sensors
 
 # Resolve the directory of this script (handles symlinks)
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+PID_HELPER="${SCRIPT_DIR}/pidfile.sh"
+if [ ! -r "$PID_HELPER" ]; then
+    echo "Missing PID helper at $PID_HELPER." >&2
+    exit 1
+fi
 source "${SCRIPT_DIR}/pidfile.sh"
 PYTHON=${PYTHON:-python3}
 PIDFILE="${SCRIPT_DIR}/exporter.pid"

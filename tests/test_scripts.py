@@ -73,6 +73,23 @@ class PidFileValidationTests(unittest.TestCase):
                     self._read_valid_pid(contents).returncode, 0
                 )
 
+    def test_scripts_abort_when_pid_helper_is_missing(self):
+        (self.dir / "pidfile.sh").unlink()
+        self.pidfile.write_text("42\n")
+
+        for script in ("kill-exporter.sh", "run_exporter.sh"):
+            with self.subTest(script=script):
+                result = subprocess.run(
+                    ["bash", str(self.dir / script)],
+                    capture_output=True, text=True, timeout=10,
+                    env=dict(self.env, PYTHON="/bin/true"),
+                )
+
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Missing PID helper", result.stderr)
+                self.assertEqual(self.pidfile.read_text(), "42\n")
+                self.assertNotIn("Exporter started", result.stdout)
+
     def test_kill_script_refuses_invalid_pid_without_signaling(self):
         marker = self.dir / "sudo-called"
         self._write_stub(

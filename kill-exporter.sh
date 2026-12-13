@@ -4,6 +4,11 @@
 
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 PIDFILE="${SCRIPT_DIR}/exporter.pid"
+PID_HELPER="${SCRIPT_DIR}/pidfile.sh"
+if [ ! -r "$PID_HELPER" ]; then
+    echo "Missing PID helper at $PID_HELPER." >&2
+    exit 1
+fi
 source "${SCRIPT_DIR}/pidfile.sh"
 
 if [ ! -f "$PIDFILE" ]; then
