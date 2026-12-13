@@ -164,9 +164,34 @@ class SmartHealthTests(unittest.TestCase):
         )
         self.assertEqual(self._health(2, out)[0], -1)
 
-    def test_explicitly_unsupported_disk_is_ignored(self):
+    def test_all_disks_unsupported_reports_na(self):
+        # Nothing was actually assessed, so this must not be a false PASSED.
         out = "SMART support is: Unavailable - Device lacks SMART capability\n"
+        self.assertEqual(self._health(0, out)[0], -1)
+
+    def test_unsupported_disk_is_ignored_when_another_passes(self):
+        outputs = {
+            "/dev/sda": (0, "SMART support is: Unavailable - Device lacks SMART capability\n"),
+            "/dev/sdb": (0, "SMART overall-health self-assessment test result: PASSED\n"),
+        }
+        with patch("exporter.run_cmd", return_value="sda\nsdb\n"), \
+             patch("exporter.run_cmd_checked", side_effect=lambda cmd: outputs[cmd.split()[-1]]):
+            self.assertEqual(exporter.smart_health(), 1)
+
+    def test_nvme_health_is_read_without_ata_support_line(self):
+        out = (
+            "SMART/Health Information (NVMe Log 0x02)\n"
+            "SMART overall-health self-assessment test result: PASSED\n"
+        )
         self.assertEqual(self._health(0, out)[0], 1)
+
+    def test_nvme_failing_health_is_reported(self):
+        out = "SMART overall-health self-assessment test result: FAILED!\n"
+        self.assertEqual(self._health(4, out)[0], 0)
+
+    def test_available_smart_without_health_line_reports_unknown(self):
+        out = "SMART support is: Available - device has SMART capability\n"
+        self.assertEqual(self._health(0, out)[0], -1)
 
     def test_failing_health_is_reported(self):
         out = (

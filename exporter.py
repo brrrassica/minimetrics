@@ -453,6 +453,8 @@ def smart_health() -> int:
             logger.warning("No disks found (lsblk produced no usable output)")
             return -1
 
+        verified = 0
+        unavailable = 0
         for disk in disks:
             device = f"/dev/{disk}"
             rc, out = run_cmd_checked(f"smartctl -a {device}")
@@ -465,35 +467,41 @@ def smart_health() -> int:
                 logger.warning(f"smartctl produced no output for {device} (rc={rc}), health unknown")
                 return -1
 
-            # Check if SMART is supported
-            supported = any("SMART support is:" in line and "Available" in line for line in lines)
-            unavailable = any("SMART support is:" in line and "Unavailable" in line for line in lines)
-
-            if not supported:
-                # Only ignore the disk when smartctl itself reports SMART as
-                # unavailable; any other output (e.g. permission denied) means
-                # the check could not run.
-                if unavailable:
-                    logger.debug(f"SMART not supported on {device}, ignoring")
-                    continue
-                logger.warning(f"smartctl could not query {device} (rc={rc}), health unknown")
-                return -1
-
-            # Check health
+            # Check health first: NVMe (and some other) devices report the
+            # overall-health line without the ATA-specific "SMART support is:"
+            # section, so capability detection must not gate it.
             health_lines = [line for line in lines if "SMART overall-health self-assessment test result" in line]
 
             if health_lines:
-                health_line = health_lines[0]
-                if "FAILED" in health_line:
+                verified += 1
+                if "FAILED" in health_lines[0]:
                     logger.warning(f"SMART health: FAILED on {device}")
                     return 0
-                else:
-                    logger.debug(f"SMART health: PASSED on {device}")
-            else:
-                logger.warning(f"No health result found for {device}")
-                continue  # Treat as not failed
+                logger.debug(f"SMART health: PASSED on {device}")
+                continue
 
-        logger.debug("All SMART health checks passed or not applicable")
+            # No health line: distinguish "SMART not supported" (ignore the
+            # disk) from "SMART available but health unknown" (report N/A).
+            supported = any("SMART support is:" in line and "Available" in line for line in lines)
+            smart_unavailable = any("SMART support is:" in line and "Unavailable" in line for line in lines)
+
+            if smart_unavailable and not supported:
+                logger.debug(f"SMART not supported on {device}, ignoring")
+                unavailable += 1
+                continue
+            if supported:
+                logger.warning(f"No health result found for {device} (rc={rc}), health unknown")
+            else:
+                logger.warning(f"smartctl could not query {device} (rc={rc}), health unknown")
+            return -1
+
+        if verified == 0:
+            # Nothing was actually assessed (e.g. every disk reports SMART
+            # unavailable): report N/A rather than a false PASSED.
+            logger.warning(f"No disk health could be verified ({unavailable} unavailable), reporting N/A")
+            return -1
+
+        logger.debug(f"All SMART health checks passed ({verified} verified, {unavailable} unavailable)")
         return 1
         
     except Exception as e:
