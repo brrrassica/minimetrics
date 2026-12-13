@@ -73,6 +73,13 @@ class CommandOutputParsingTests(unittest.TestCase):
         self.assertEqual(exporter.process_count(), 386)
         run_cmd.assert_called_once_with("ps -e --no-headers | wc -l")
 
+    @patch("exporter.run_cmd")
+    def test_process_count_returns_error_sentinel_for_bad_output(self, run_cmd):
+        for output in ("", " \n", "not-a-number\n", "0\n"):
+            with self.subTest(output=output):
+                run_cmd.return_value = output
+                self.assertEqual(exporter.process_count(), -1)
+
     DF_HEADER = "Filesystem Type 1B-blocks Used Available Use% Mounted on"
 
     @patch("exporter.run_cmd")
@@ -288,6 +295,14 @@ class MetricsStateTests(unittest.TestCase):
         self.assertEqual(exporter.metrics["filesystem_usage_percent"], 50.0)
         self.assertEqual(exporter.metrics["cpu_usage_percent"], 10.0)
         self.assertEqual(exporter.metrics["process_count"], 5)
+
+    def test_collect_omits_process_count_when_unavailable(self):
+        with patch.multiple(
+            "exporter", **self.collector_patches(process_count=lambda: -1)
+        ):
+            exporter.collect()
+
+        self.assertNotIn("process_count", exporter.metrics)
 
     def test_collect_uses_one_df_snapshot_for_both_filesystem_metrics(self):
         stats_mock = Mock(return_value=[("/dev/sda1", "ext4", 100, 25)])

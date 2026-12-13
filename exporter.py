@@ -306,15 +306,24 @@ def network_io() -> tuple:
 
 def process_count() -> int:
     """Count the number of processes using ``ps -e --no-headers | wc -l``.
+
+    Returns -1 when the count cannot be obtained, since a live system can
+    never have zero processes and 0 would be indistinguishable from real data.
     """
     try:
-        out = run_cmd("ps -e --no-headers | wc -l")
-        count = int(out.strip())
+        out = run_cmd("ps -e --no-headers | wc -l").strip()
+        if not out.isdigit():
+            logger.error(f"Process count failed: unexpected output {out!r}")
+            return -1
+        count = int(out)
+        if count <= 0:
+            logger.error(f"Process count failed: invalid count {count}")
+            return -1
         logger.debug(f"Process count: {count}")
         return count
     except Exception as e:
         logger.error(f"Process count failed: {e}")
-        return 0
+        return -1
 
 
 # Filesystem types that are pseudo filesystems (or read-only image mounts)
@@ -614,7 +623,9 @@ def collect():
         rx, tx = network_io()
         new_metrics["network_receive_megabytes_total"] = rx
         new_metrics["network_transmit_megabytes_total"] = tx
-        new_metrics["process_count"] = process_count()
+        processes = process_count()
+        if processes >= 0:
+            new_metrics["process_count"] = processes
         # Take one df snapshot so the aggregate and per-device filesystem
         # metrics describe the same filesystems within a scrape.
         fs_stats = _block_filesystem_stats()

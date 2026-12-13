@@ -20,7 +20,7 @@ A minimal, self‑contained metrics exporter written in **Python 3** with a tin
 | `network_receive_megabytes_total` | Total network received megabytes (cumulative) |
 | `network_transmit_megabytes_total` | Total network transmitted megabytes (cumulative) |
 | `network_dropped_packets_total` | Total dropped packets across all interfaces |
-| `process_count` | Number of processes |
+| `process_count` | Number of processes (omitted when collection fails) |
 | `filesystem_usage_percent` | Aggregate filesystem usage percentage |
 | `filesystem_usage_percent_{device}` | Filesystem usage percentage per block device, with the `/dev/` prefix dropped and other non-alphanumeric characters hex-escaped (e.g., `filesystem_usage_percent_sda1`) |
 | `exporter_last_collection_timestamp` | Unix timestamp of the last fully successful collection |
