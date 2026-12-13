@@ -363,10 +363,12 @@ def _block_filesystem_stats() -> list:
             pending_device = parts[0]
             continue
         if pending_device is not None:
-            if len(parts) == 6:
+            if len(parts) >= 6:
                 parts = [pending_device] + parts
             pending_device = None
-        if len(parts) != 7:
+        # The "Mounted on" column may contain spaces, so only require the six
+        # fixed columns and treat everything after them as the mount point.
+        if len(parts) < 7:
             continue
         device, fstype = parts[0], parts[1]
         try:
@@ -380,13 +382,18 @@ def _block_filesystem_stats() -> list:
     return stats
 
 
-def filesystem_usage() -> float:
+def filesystem_usage(stats: list | None = None) -> float:
     """Aggregate filesystem usage from ``df -B1 -T`` (bytes) and return the overall % used.
+
+    *stats* may be a snapshot from :func:`_block_filesystem_stats` so the
+    aggregate and per-device metrics come from the same ``df`` output.
     """
     try:
         total = 0
         used = 0
-        for _device, _fstype, fs_total, fs_used in _block_filesystem_stats():
+        if stats is None:
+            stats = _block_filesystem_stats()
+        for _device, _fstype, fs_total, fs_used in stats:
             total += fs_total
             used += fs_used
         percent = (used / total) * 100.0 if total else 0.0
@@ -397,11 +404,17 @@ def filesystem_usage() -> float:
         return 0.0
 
 
-def per_device_filesystem_usage() -> dict:
-    """Parse ``df -B1 -T`` and return a dict mapping device names to usage percent for block devices."""
+def per_device_filesystem_usage(stats: list | None = None) -> dict:
+    """Parse ``df -B1 -T`` and return a dict mapping device names to usage percent for block devices.
+
+    *stats* may be a snapshot from :func:`_block_filesystem_stats` shared with
+    :func:`filesystem_usage` so both metrics describe the same filesystems.
+    """
     try:
         usage = {}
-        for device, _fstype, total, used in _block_filesystem_stats():
+        if stats is None:
+            stats = _block_filesystem_stats()
+        for device, _fstype, total, used in stats:
             usage[device] = (used / total) * 100.0 if total else 0.0
         logger.debug(f"Per-device filesystem: {len(usage)} block devices tracked")
         return usage
@@ -602,10 +615,12 @@ def collect():
         new_metrics["network_receive_megabytes_total"] = rx
         new_metrics["network_transmit_megabytes_total"] = tx
         new_metrics["process_count"] = process_count()
-        # Overall filesystem usage percent
-        new_metrics["filesystem_usage_percent"] = filesystem_usage()
+        # Take one df snapshot so the aggregate and per-device filesystem
+        # metrics describe the same filesystems within a scrape.
+        fs_stats = _block_filesystem_stats()
+        new_metrics["filesystem_usage_percent"] = filesystem_usage(fs_stats)
         # Per-device filesystem usage metrics
-        device_usage = per_device_filesystem_usage()
+        device_usage = per_device_filesystem_usage(fs_stats)
         for device, percent in device_usage.items():
             # Sanitize device name for metric key - Prometheus compatible.
             # The encoding is reversible/injective so distinct devices never

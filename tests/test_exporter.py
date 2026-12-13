@@ -8,7 +8,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import exporter
 
@@ -107,6 +107,29 @@ class CommandOutputParsingTests(unittest.TestCase):
 
         self.assertEqual(exporter.per_device_filesystem_usage(), {"/dev/sdb1": 10.0})
         self.assertAlmostEqual(exporter.filesystem_usage(), 10.0)
+
+    @patch("exporter.run_cmd")
+    def test_df_keeps_rows_with_spaces_in_mount_point(self, run_cmd):
+        run_cmd.return_value = (
+            self.DF_HEADER + "\n"
+            "/dev/sdc1 ext4 200000 50000 150000 25% /mnt/backup drive\n"
+        )
+
+        self.assertEqual(exporter.per_device_filesystem_usage(), {"/dev/sdc1": 25.0})
+        self.assertAlmostEqual(exporter.filesystem_usage(), 25.0)
+
+    @patch("exporter.run_cmd")
+    def test_df_joins_wrapped_device_with_spaced_mount_point(self, run_cmd):
+        run_cmd.return_value = (
+            self.DF_HEADER + "\n"
+            "/dev/mapper/vg--data\n"
+            "                     ext4 100000 25000 75000 25% /mnt/my data\n"
+        )
+
+        self.assertEqual(
+            exporter.per_device_filesystem_usage(),
+            {"/dev/mapper/vg--data": 25.0},
+        )
 
     def test_sanitize_device_name_is_reversible_and_injective(self):
         cases = {
@@ -224,8 +247,7 @@ class MetricsStateTests(unittest.TestCase):
             "disk_io": lambda: (1.0, 2.0),
             "network_io": lambda: (3.0, 4.0),
             "process_count": lambda: 5,
-            "filesystem_usage": lambda: 6.0,
-            "per_device_filesystem_usage": lambda: {},
+            "_block_filesystem_stats": lambda: [],
             "swap_usage_percent": lambda: 7.0,
             "network_dropped_packets": lambda: 8,
         }
@@ -254,7 +276,7 @@ class MetricsStateTests(unittest.TestCase):
 
     def test_collect_publishes_complete_metrics_and_prunes_stale_devices(self):
         patches = self.collector_patches(
-            per_device_filesystem_usage=lambda: {"/dev/sda1": 50.0}
+            _block_filesystem_stats=lambda: [("/dev/sda1", "ext4", 100, 50)]
         )
         exporter.metrics["filesystem_usage_percent_dev_sda9"] = 99.0
 
@@ -263,17 +285,30 @@ class MetricsStateTests(unittest.TestCase):
 
         self.assertNotIn("filesystem_usage_percent_dev_sda9", exporter.metrics)
         self.assertEqual(exporter.metrics["filesystem_usage_percent_sda1"], 50.0)
+        self.assertEqual(exporter.metrics["filesystem_usage_percent"], 50.0)
         self.assertEqual(exporter.metrics["cpu_usage_percent"], 10.0)
         self.assertEqual(exporter.metrics["process_count"], 5)
+
+    def test_collect_uses_one_df_snapshot_for_both_filesystem_metrics(self):
+        stats_mock = Mock(return_value=[("/dev/sda1", "ext4", 100, 25)])
+
+        with patch.multiple(
+            "exporter", **self.collector_patches(_block_filesystem_stats=stats_mock)
+        ):
+            exporter.collect()
+
+        stats_mock.assert_called_once_with()
+        self.assertEqual(exporter.metrics["filesystem_usage_percent"], 25.0)
+        self.assertEqual(exporter.metrics["filesystem_usage_percent_sda1"], 25.0)
 
     def test_collect_keeps_colliding_device_names_distinct(self):
         # /dev/foo-bar and /dev/foo_bar both collapsed to dev_foo_bar before;
         # the reversible encoding must keep them as separate metric keys.
         patches = self.collector_patches(
-            per_device_filesystem_usage=lambda: {
-                "/dev/foo-bar": 10.0,
-                "/dev/foo_bar": 20.0,
-            }
+            _block_filesystem_stats=lambda: [
+                ("/dev/foo-bar", "ext4", 100, 10),
+                ("/dev/foo_bar", "ext4", 100, 20),
+            ]
         )
 
         with patch.multiple("exporter", **patches):
