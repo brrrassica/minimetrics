@@ -11,8 +11,8 @@ if [ ! -f "$PIDFILE" ]; then
     exit 1
 fi
 
-if ! PID=$(read_valid_pid "$PIDFILE"); then
-    echo "Invalid PID file contents at $PIDFILE. Removing it." >&2
+if ! PID=$(read_exporter_pid "$PIDFILE" "${SCRIPT_DIR}/exporter.py"); then
+    echo "PID file does not reference a running exporter. Removing it." >&2
     rm -f "$PIDFILE"
     exit 1
 fi

@@ -13,3 +13,18 @@ read_valid_pid() {
     [ "$pid" -gt 1 ] 2>/dev/null || return 1
     printf '%s\n' "$pid"
 }
+
+# Print the PID from *file* only when it belongs to a process whose command
+# line contains *expected_arg* as one whole argument (usually exporter.py).
+# A recycled or unrelated PID is treated as stale rather than signaled.
+read_exporter_pid() {
+    local pidfile=$1 expected=$2 pid cmdline
+    pid=$(read_valid_pid "$pidfile") || return 1
+    [ -r "/proc/$pid/cmdline" ] || return 1
+    cmdline=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
+    case $'\n'"$cmdline"$'\n' in
+        *$'\n'"$expected"$'\n'*) ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$pid"
+}

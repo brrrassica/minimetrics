@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,8 +29,8 @@ class PidFileValidationTests(unittest.TestCase):
         path.write_text(content)
         path.chmod(0o755)
 
-    def _start_sleep(self):
-        process = subprocess.Popen(["sleep", "30"])
+    def _start_process(self, args):
+        process = subprocess.Popen(args)
 
         def stop():
             if process.poll() is None:
@@ -38,6 +39,14 @@ class PidFileValidationTests(unittest.TestCase):
 
         self.addCleanup(stop)
         return process
+
+    def _start_sleep(self):
+        return self._start_process(["sleep", "30"])
+
+    def _start_exporter(self):
+        script = self.dir / "exporter.py"
+        script.write_text("import time\ntime.sleep(30)\n")
+        return self._start_process([sys.executable, str(script)])
 
     def _read_valid_pid(self, contents=None, path=None):
         if path is None:
@@ -81,7 +90,7 @@ class PidFileValidationTests(unittest.TestCase):
         self.assertFalse(self.pidfile.exists())
 
     def test_kill_script_signals_valid_running_pid(self):
-        process = self._start_sleep()
+        process = self._start_exporter()
         self.pidfile.write_text(f"{process.pid}\n")
 
         result = subprocess.run(
@@ -93,6 +102,24 @@ class PidFileValidationTests(unittest.TestCase):
         process.wait(timeout=5)
         self.assertFalse(self.pidfile.exists())
 
+    def test_kill_script_refuses_unrelated_pid_without_signaling(self):
+        process = self._start_sleep()
+        marker = self.dir / "sudo-called"
+        self._write_stub(
+            "sudo", f'#!/usr/bin/env bash\ntouch "{marker}"\nexit 0\n'
+        )
+        self.pidfile.write_text(f"{process.pid}\n")
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "kill-exporter.sh")],
+            capture_output=True, text=True, env=self.env, timeout=10,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.pidfile.exists())
+        self.assertIsNone(process.poll())
+
     def test_run_script_treats_invalid_pid_as_stale_and_starts(self):
         self.pidfile.write_text("0\n")
 
@@ -103,11 +130,26 @@ class PidFileValidationTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Invalid PID file contents", result.stdout)
+        self.assertIn("does not reference a running exporter", result.stdout)
         self.assertIn("Exporter started", result.stdout)
 
-    def test_run_script_does_not_start_when_pid_is_running(self):
+    def test_run_script_treats_unrelated_pid_as_stale_and_starts(self):
         process = self._start_sleep()
+        self.pidfile.write_text(f"{process.pid}\n")
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "run_exporter.sh")],
+            capture_output=True, text=True, timeout=10,
+            env=dict(self.env, PYTHON="/bin/true"),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("does not reference a running exporter", result.stdout)
+        self.assertIn("Exporter started", result.stdout)
+        self.assertNotEqual(self.pidfile.read_text().strip(), str(process.pid))
+
+    def test_run_script_does_not_start_when_pid_is_running(self):
+        process = self._start_exporter()
         self.pidfile.write_text(f"{process.pid}\n")
 
         result = subprocess.run(

@@ -14,8 +14,8 @@ PIDFILE="${SCRIPT_DIR}/exporter.pid"
 
 # If a PID file exists and the process is still running, do not start another instance
 if [ -f "$PIDFILE" ]; then
-    if ! PID=$(read_valid_pid "$PIDFILE"); then
-        echo "Invalid PID file contents; treating as stale."
+    if ! PID=$(read_exporter_pid "$PIDFILE" "${SCRIPT_DIR}/exporter.py"); then
+        echo "PID file does not reference a running exporter; treating as stale."
         rm -f "$PIDFILE"
     elif kill -0 "$PID" 2>/dev/null; then
         echo "Exporter already running with PID $PID"
