@@ -87,13 +87,14 @@ You should see a plain‑text response containing the metric names and values.
 The exporter can be bundled into a zipapp for easy distribution:
 ```bash
 # From the project root
-python -m zipapp . -p "#!/usr/bin/env python3" -o mini_exporter.pyz
+python -m zipapp . -p "/usr/bin/env python3" -m "exporter:main" -c -o mini_exporter.pyz
 chmod +x mini_exporter.pyz
 ```
 Run the zipapp directly:
 ```bash
 ./mini_exporter.pyz
 ```
+`config.json` and `exporter.log` are resolved next to the `.pyz` file itself, so keep a `config.json` alongside the archive after bundling.
 
 ## Memory Optimisation
 - All imports are from the Python standard library.

@@ -16,7 +16,10 @@ logger = logging.getLogger(__name__)
 
 # Directory containing this script; used to anchor the log file (and CONFIG_PATH
 # below) next to the exporter rather than in the caller's working directory.
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+# When bundled as a zipapp, __file__ points inside the archive (whose parent
+# entry is the .pyz file itself), so anchor to the directory holding the .pyz.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SCRIPT_DIR = _SCRIPT_DIR if os.path.isdir(_SCRIPT_DIR) else os.path.dirname(_SCRIPT_DIR)
 
 logging.basicConfig(
     level=logging.INFO,
