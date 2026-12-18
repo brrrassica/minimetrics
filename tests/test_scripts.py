@@ -181,6 +181,22 @@ class PidFileValidationTests(unittest.TestCase):
                       result.stdout)
         self.assertEqual(self.pidfile.read_text().strip(), str(process.pid))
 
+    def test_run_script_warns_when_unprivileged_cannot_monitor_disks(self):
+        groups = subprocess.run(
+            ["id", "-nG"], capture_output=True, text=True
+        ).stdout.split()
+        if os.geteuid() == 0 or "disk" in groups:
+            self.skipTest("running with disk-monitoring privileges")
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "run_exporter.sh")],
+            capture_output=True, text=True, timeout=10,
+            env=dict(self.env, PYTHON="/bin/true"),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cannot use iotop/smartctl", result.stderr)
+
     @unittest.skipUnless(shutil.which("flock"), "flock command not available")
     def test_run_script_defers_to_concurrent_start(self):
         lockfile = self.dir / ".exporter.lock"

@@ -63,6 +63,8 @@ chmod +x run_exporter.sh exporter.py
 # The process writes its PID to exporter.pid and logs to exporter.log
 ```
 
+The collector runs as the invoking user. `iotop` requires root (or `CAP_NET_ADMIN`) and `smartctl` requires root or membership in the `disk` group; when started unprivileged, `run_exporter.sh` skips installing them and warns that `disk_read/write_megabytes_per_second` and `smart_health_status` will be N/A.
+
 Prometheus can be configured to scrape the exporter:
 ```yaml
 scrape_configs:
