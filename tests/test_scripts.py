@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -21,6 +22,7 @@ class PidFileValidationTests(unittest.TestCase):
         self.bin.mkdir()
         self._write_stub("sudo", '#!/usr/bin/env bash\nexec "$@"\n')
         self._write_stub("apt", "#!/usr/bin/env bash\nexit 0\n")
+        self._write_stub("apt-get", "#!/usr/bin/env bash\nexit 0\n")
         self._write_stub("sleep", "#!/usr/bin/env bash\nexit 0\n")
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
 
@@ -179,6 +181,37 @@ class PidFileValidationTests(unittest.TestCase):
         self.assertIn(f"Exporter already running with PID {process.pid}",
                       result.stdout)
         self.assertEqual(self.pidfile.read_text().strip(), str(process.pid))
+
+    def test_run_script_exits_without_starting_when_start_lock_is_held(self):
+        # Two concurrent start invocations must not both spawn a daemon: while
+        # one holds .exporter.lock, another must exit without spawning or
+        # overwriting the PID file.
+        lockfile = self.dir / ".exporter.lock"
+        holder = subprocess.Popen(
+            ["flock", str(lockfile), "-c",
+             f"{sys.executable} -c 'import time; time.sleep(5)'"],
+        )
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        # Wait until the holder actually owns the lock (flock -n then fails).
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if lockfile.exists() and subprocess.run(
+                ["flock", "-n", str(lockfile), "true"], check=False
+            ).returncode != 0:
+                break
+            time.sleep(0.05)
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "run_exporter.sh")],
+            capture_output=True, text=True, timeout=10,
+            env=dict(self.env, PYTHON="/bin/true"),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Another start invocation", result.stdout)
+        self.assertNotIn("Exporter started", result.stdout)
+        self.assertFalse(self.pidfile.exists())
 
 
 if __name__ == "__main__":

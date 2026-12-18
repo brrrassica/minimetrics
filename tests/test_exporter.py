@@ -450,14 +450,52 @@ class MetricsStateTests(unittest.TestCase):
         self.assertEqual(handler.status, 503)
         self.assertEqual(handler.wfile.getvalue(), b"")
 
-    def _make_handler(self):
+    def test_do_get_does_not_send_500_after_response_is_committed(self):
+        # A client disconnect mid-write raises BrokenPipeError after the 200
+        # status line and headers are already on the wire; appending a 500
+        # would corrupt the response with a second status line.
+        class BrokenWrite:
+            def write(self, _data):
+                raise BrokenPipeError("client disconnected")
+
+        exporter.metrics["cpu_usage_percent"] = 1.0
+        exporter.last_success_ts = time.time()
+        handler = self._make_handler(wfile=BrokenWrite())
+
+        exporter.MetricsHandler.do_GET(handler)
+
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(handler.responses, [200])
+
+    def test_do_get_sends_500_when_nothing_is_committed(self):
+        # A failure before any status line is written must still produce 500.
+        exporter.metrics["cpu_usage_percent"] = 1.0
+        exporter.last_success_ts = time.time()
+        handler = self._make_handler()
+
+        with patch(
+            "exporter.get_snapshot_and_freshness",
+            side_effect=RuntimeError("snapshot failed"),
+        ):
+            exporter.MetricsHandler.do_GET(handler)
+
+        self.assertEqual(handler.status, 500)
+        self.assertEqual(handler.responses, [500])
+
+    def _make_handler(self, wfile=None):
+        def send_response(self, code):
+            self.status = code
+            self.responses.append(code)
+
         return type(
             "Handler",
             (),
             {
                 "path": "/metrics",
-                "wfile": io.BytesIO(),
-                "send_response": lambda self, code: setattr(self, "status", code),
+                "wfile": wfile if wfile is not None else io.BytesIO(),
+                "responses": [],
+                "status": None,
+                "send_response": send_response,
                 "send_header": lambda self, key, value: None,
                 "end_headers": lambda self: None,
             },
@@ -478,10 +516,30 @@ class LoadConfigValidationTests(unittest.TestCase):
             os.unlink(path)
 
     def test_invalid_interval_falls_back_to_default(self):
-        for bad in (0, -5, "15abc", None, True):
+        for bad in (0, -5, "15abc", None, True,
+                    float("inf"), float("-inf"), float("nan"), "inf", "nan"):
             with self.subTest(interval=bad):
                 cfg = self._load({"interval": bad})
                 self.assertEqual(cfg["interval"], exporter.DEFAULT_CONFIG["interval"])
+
+    def test_nonfinite_json_interval_literals_fall_back_to_default(self):
+        # json.loads accepts bare Infinity/NaN literals by default; both must
+        # be rejected because they break time.sleep() and the staleness gate.
+        for literal in ("Infinity", "NaN"):
+            with self.subTest(literal=literal):
+                with tempfile.NamedTemporaryFile(
+                    "w", suffix=".json", delete=False
+                ) as f:
+                    f.write(f'{{"interval": {literal}}}')
+                    path = f.name
+                try:
+                    with patch.object(exporter, "CONFIG_PATH", path):
+                        cfg = exporter.load_config()
+                finally:
+                    os.unlink(path)
+                self.assertEqual(
+                    cfg["interval"], exporter.DEFAULT_CONFIG["interval"]
+                )
 
     def test_valid_interval_values_are_kept(self):
         self.assertEqual(self._load({"interval": 15})["interval"], 15)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import math
 import os
 import re
 import subprocess
@@ -112,16 +113,23 @@ def load_config() -> dict:
         cfg["mode"] = "metal"
     if cfg["mode"] not in ("metal", "vm"):
         cfg["mode"] = "metal"
-    # Validate interval: must be a number > 0, otherwise time.sleep() would
-    # spin hot (0) or raise TypeError/ValueError every cycle.
+    # Validate interval: must be a finite number > 0. Non-finite values pass a
+    # bare `> 0` check but break time.sleep() (OverflowError for inf,
+    # ValueError for NaN) every collector cycle, and make the scrape-side
+    # staleness gate never trip (inf * n or NaN * n is never exceeded).
     interval = cfg["interval"]
     if isinstance(interval, str):
         try:
             interval = float(interval)
         except ValueError:
             interval = None
-    if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
-        logger.warning(f"Config interval must be a number > 0 ({cfg['interval']!r}), using default")
+    if (
+        isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or not math.isfinite(interval)
+        or interval <= 0
+    ):
+        logger.warning(f"Config interval must be a finite number > 0 ({cfg['interval']!r}), using default")
         interval = DEFAULT_CONFIG["interval"]
     cfg["interval"] = interval
     # Validate port: must be an integer in 1-65535, otherwise the HTTP server
@@ -741,9 +749,15 @@ class MetricsHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         logger.debug(f"Handling GET request for path: {self.path}")
+        # Track whether a status line is already on the wire: once the
+        # response is committed (e.g. the client disconnects mid-write of the
+        # 200 body), a 500 can no longer be sent and would only corrupt the
+        # stream or raise a secondary exception.
+        committed = False
         try:
             if self.path != "/metrics":
                 self.send_response(404)
+                committed = True
                 self.end_headers()
                 logger.warning(f"404 for path: {self.path}")
                 return
@@ -757,6 +771,7 @@ class MetricsHandler(http.server.BaseHTTPRequestHandler):
                     f"(last success ts={last_success}, now={now}, interval={interval})"
                 )
                 self.send_response(503)
+                committed = True
                 self.end_headers()
                 return
             snapshot["exporter_last_collection_timestamp"] = last_success
@@ -772,12 +787,17 @@ class MetricsHandler(http.server.BaseHTTPRequestHandler):
                 lines.append(f"{name} {value_str}")
             output = ("\n".join(lines) + "\n").encode()
             self.send_response(200)
+            committed = True
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.end_headers()
             self.wfile.write(output)
             logger.debug(f"Served /metrics: {len(snapshot)} metrics, {len(output)} bytes")
         except Exception as e:
             logger.error(f"Error serving /metrics: {e}", exc_info=True)
+            if committed:
+                # The status line and headers were already sent (e.g. the
+                # client disconnected mid-write); nothing to answer with.
+                return
             self.send_response(500)
             self.end_headers()
 

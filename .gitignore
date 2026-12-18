@@ -1,4 +1,5 @@
 plans/
 exporter.log
 exporter.pid
+.exporter.lock
 __pycache__/
