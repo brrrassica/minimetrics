@@ -56,6 +56,50 @@ class CommandOutputParsingTests(unittest.TestCase):
         self.assertAlmostEqual(exporter.cpu_usage(), 2.0)
 
     @patch("exporter.run_cmd")
+    def test_cpu_usage_uses_last_of_two_iterations(self, run_cmd):
+        # procps-ng's first batch frame averages since boot; only the last
+        # frame reflects current utilization.
+        run_cmd.return_value = (
+            "%Cpu(s):  0.5 us,  0.5 sy, 99.0 id\n"
+            "Tasks: 386 total\n"
+            "%Cpu(s): 70.0 us, 10.0 sy, 20.0 id\n"
+        )
+
+        self.assertAlmostEqual(exporter.cpu_usage(), 80.0)
+
+    @patch("exporter.run_cmd")
+    def test_cpu_usage_nan_without_cpu_line(self, run_cmd):
+        run_cmd.return_value = "top: failed tty get\n"
+
+        self.assertTrue(math.isnan(exporter.cpu_usage()))
+
+    @patch("exporter.run_cmd")
+    def test_temperature_parses_coretemp_package_line(self, run_cmd):
+        run_cmd.return_value = (
+            "coretemp-isa-0000\n"
+            "Adapter: ISA adapter\n"
+            "Package id 0:  +45.0°C  (high = +84.0°C, crit = +100.0°C)\n"
+            "Core 0:        +43.0°C  (high = +84.0°C, crit = +100.0°C)\n"
+            "Core 1:        +47.0°C  (high = +84.0°C, crit = +100.0°C)\n"
+        )
+
+        self.assertAlmostEqual(exporter.temperature(), 45.0)
+
+    @patch("exporter.run_cmd")
+    def test_temperature_parses_k10temp_lines_without_temp_label(self, run_cmd):
+        run_cmd.return_value = "k10temp-pci-00c3\nAdapter: PCI adapter\nTdie: +52.5°C\nTctl: +72.5°C\n"
+
+        self.assertAlmostEqual(exporter.temperature(), 62.5)
+
+    @patch("exporter.run_cmd")
+    def test_temperature_still_parses_temp1_line(self, run_cmd):
+        run_cmd.return_value = (
+            "acpitz-acpi-0\nAdapter: ACPI interface\ntemp1: +31.0°C\n"
+        )
+
+        self.assertAlmostEqual(exporter.temperature(), 31.0)
+
+    @patch("exporter.run_cmd")
     def test_network_dropped_packets_sums_rx_and_tx_drops(self, run_cmd):
         run_cmd.return_value = (
             "Inter-|   Receive                        "
@@ -332,6 +376,15 @@ class MetricsStateTests(unittest.TestCase):
             exporter.collect()
 
         self.assertNotIn("process_count", exporter.metrics)
+
+    def test_collect_omits_temperature_in_vm_mode(self):
+        # VM mode skips hardware-specific metrics; a fabricated 0.0°C must
+        # not be exported, while smart_health_status keeps its -1 sentinel.
+        with patch.multiple("exporter", **self.collector_patches()):
+            exporter.collect()
+
+        self.assertNotIn("temperature_celsius", exporter.metrics)
+        self.assertEqual(exporter.metrics["smart_health_status"], -1)
 
     def test_collect_uses_one_df_snapshot_for_both_filesystem_metrics(self):
         stats_mock = Mock(return_value=[("/dev/sda1", "ext4", 100, 25)])

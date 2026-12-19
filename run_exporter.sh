@@ -5,12 +5,28 @@
 # Install optional metrics tools only when they are missing and apt is
 # available. Never touch the package manager on every start, and never assume
 # a Debian/Ubuntu system.
+# iotop needs root or CAP_NET_ADMIN and smartctl needs root or the disk
+# group, but the daemon below is started as the plain invoking user. Without
+# those privileges disk I/O and SMART metrics stay unmeasurable, so installing
+# those two packages would be pointless — warn and skip them instead.
+privileged=1
+if [ "$(id -u)" -ne 0 ] && ! id -nG "$(id -un)" 2>/dev/null | grep -qw disk; then
+    privileged=0
+fi
+
 missing=()
 for entry in "smartmontools:smartctl" "iotop:iotop" "lm-sensors:sensors"; do
     package=${entry%%:*}
     tool=${entry##*:}
+    [ "$privileged" -eq 0 ] && [ "$tool" != sensors ] && continue
     command -v "$tool" >/dev/null 2>&1 || missing+=("$package")
 done
+if [ "$privileged" -eq 0 ]; then
+    echo "Warning: starting unprivileged (not root, not in the disk group):" \
+        "the daemon cannot use iotop/smartctl, so disk I/O and SMART health" \
+        "metrics will be N/A. Run as root or add the user to the disk group" \
+        "to enable them." >&2
+fi
 if [ ${#missing[@]} -gt 0 ]; then
     if command -v apt-get >/dev/null 2>&1; then
         echo "Installing missing metrics tools: ${missing[*]}"

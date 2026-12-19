@@ -189,24 +189,27 @@ def run_cmd_checked(command: str) -> tuple:
 # ---------------------------------------------------------------------------
 
 def cpu_usage() -> float:
-    """Parse ``top -bn1`` to obtain the overall CPU usage percentage.
+    """Parse ``top -bn2`` to obtain the overall CPU usage percentage.
 
-    The line ``%Cpu(s):  2.0 us,  1.0 sy, … 96.5 id, …`` is used – the idle
-    percentage is subtracted from 100 %.
+    Batch mode needs two iterations: the ``%Cpu(s)`` summary of the first
+    frame is an average since boot, so only the last frame reflects the
+    current utilization. The line ``%Cpu(s):  2.0 us,  1.0 sy, … 96.5 id, …``
+    is used – the idle percentage is subtracted from 100 %.
     """
     try:
-        out = run_cmd("top -bn1")
-        for line in out.splitlines():
-            if "%Cpu" in line:
-                # procps-ng may emit ``id,`` instead of ``id``.
-                match = re.search(r"(\d+(?:\.\d+)?)\s+id\b", line)
-                if match:
-                    idle = float(match.group(1))
-                    logger.debug(f"CPU idle: {idle}%, usage: {100.0 - idle}%")
-                    return 100.0 - idle
-                logger.debug("No idle value found on CPU line: %s", line)
-        logger.warning("No CPU line found in top output")
-        return float("nan")
+        out = run_cmd("top -bn2")
+        cpu_lines = [line for line in out.splitlines() if "%Cpu" in line]
+        if not cpu_lines:
+            logger.warning("No CPU line found in top output")
+            return float("nan")
+        # procps-ng may emit ``id,`` instead of ``id``.
+        match = re.search(r"(\d+(?:\.\d+)?)\s+id\b", cpu_lines[-1])
+        if not match:
+            logger.debug("No idle value found on CPU line: %s", cpu_lines[-1])
+            return float("nan")
+        idle = float(match.group(1))
+        logger.debug(f"CPU idle: {idle}%, usage: {100.0 - idle}%")
+        return 100.0 - idle
     except Exception as e:
         logger.error(f"CPU usage collection failed: {e}")
         return float("nan")
@@ -465,13 +468,16 @@ def temperature() -> float:
         out = run_cmd("sensors")
         temps = []
         for line in out.splitlines():
-            if "temp" in line.lower() and "+" in line and "°C" in line:
+            # Match a "<label>: +45.0°C" reading, e.g. coretemp's
+            # "Package id 0:"/"Core 0:", k10temp's "Tdie:", or "temp1:".
+            # Anchoring on the label colon instead of the literal "temp"
+            # substring keeps the common CPU sources parseable and naturally
+            # ignores annotations like "(high = +84.0°C)" that never follow
+            # the colon directly.
+            match = re.match(r"^[^:]+:\s*\+?(\d+(?:\.\d+)?)\s*°C", line)
+            if match:
                 try:
-                    start = line.find('+')
-                    end = line.find('°C')
-                    if start != -1 and end != -1:
-                        temp_val = float(line[start + 1:end])
-                        temps.append(temp_val)
+                    temps.append(float(match.group(1)))
                 except Exception as e:
                     logger.debug(f"Temperature parse error: {e}")
                     pass
@@ -689,7 +695,10 @@ def collect():
             new_metrics["temperature_celsius"] = temperature()
             new_metrics["smart_health_status"] = smart_health()
         else:
-            new_metrics["temperature_celsius"] = 0.0
+            # VM mode skips hardware-specific metrics, so no sensor reading
+            # exists. Omit the key (like process_count) instead of exporting
+            # a fabricated 0.0°C that dashboards would show as real data.
+            # smart_health_status keeps its documented -1 (N/A) sentinel.
             new_metrics["smart_health_status"] = -1
         # Publish under the same lock used by scrapers. Rebuilding the dict
         # also removes per-device keys for devices that disappeared.
