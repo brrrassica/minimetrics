@@ -113,23 +113,18 @@ def load_config() -> dict:
         cfg["mode"] = "metal"
     if cfg["mode"] not in ("metal", "vm"):
         cfg["mode"] = "metal"
-    # Validate interval: must be a finite number > 0. Non-finite values pass a
-    # bare `> 0` check but break time.sleep() (OverflowError for inf,
-    # ValueError for NaN) every collector cycle, and make the scrape-side
-    # staleness gate never trip (inf * n or NaN * n is never exceeded).
+    # Validate interval: must be a finite number > 0, otherwise time.sleep()
+    # would spin hot (0), reject inf/NaN, or raise TypeError/ValueError every
+    # cycle. A non-finite value would also permanently defeat the staleness gate.
     interval = cfg["interval"]
     if isinstance(interval, str):
         try:
             interval = float(interval)
         except ValueError:
             interval = None
-    if (
-        isinstance(interval, bool)
-        or not isinstance(interval, (int, float))
-        or not math.isfinite(interval)
-        or interval <= 0
-    ):
-        logger.warning(f"Config interval must be a finite number > 0 ({cfg['interval']!r}), using default")
+    if (isinstance(interval, bool) or not isinstance(interval, (int, float))
+            or not math.isfinite(interval) or interval <= 0):
+        logger.warning(f"Config interval must be a number > 0 ({cfg['interval']!r}), using default")
         interval = DEFAULT_CONFIG["interval"]
     cfg["interval"] = interval
     # Validate port: must be an integer in 1-65535, otherwise the HTTP server
@@ -194,24 +189,27 @@ def run_cmd_checked(command: str) -> tuple:
 # ---------------------------------------------------------------------------
 
 def cpu_usage() -> float:
-    """Parse ``top -bn1`` to obtain the overall CPU usage percentage.
+    """Parse ``top -bn2`` to obtain the overall CPU usage percentage.
 
-    The line ``%Cpu(s):  2.0 us,  1.0 sy, … 96.5 id, …`` is used – the idle
-    percentage is subtracted from 100 %.
+    Batch mode needs two iterations: the ``%Cpu(s)`` summary of the first
+    frame is an average since boot, so only the last frame reflects the
+    current utilization. The line ``%Cpu(s):  2.0 us,  1.0 sy, … 96.5 id, …``
+    is used – the idle percentage is subtracted from 100 %.
     """
     try:
-        out = run_cmd("top -bn1")
-        for line in out.splitlines():
-            if "%Cpu" in line:
-                # procps-ng may emit ``id,`` instead of ``id``.
-                match = re.search(r"(\d+(?:\.\d+)?)\s+id\b", line)
-                if match:
-                    idle = float(match.group(1))
-                    logger.debug(f"CPU idle: {idle}%, usage: {100.0 - idle}%")
-                    return 100.0 - idle
-                logger.debug("No idle value found on CPU line: %s", line)
-        logger.warning("No CPU line found in top output")
-        return float("nan")
+        out = run_cmd("top -bn2")
+        cpu_lines = [line for line in out.splitlines() if "%Cpu" in line]
+        if not cpu_lines:
+            logger.warning("No CPU line found in top output")
+            return float("nan")
+        # procps-ng may emit ``id,`` instead of ``id``.
+        match = re.search(r"(\d+(?:\.\d+)?)\s+id\b", cpu_lines[-1])
+        if not match:
+            logger.debug("No idle value found on CPU line: %s", cpu_lines[-1])
+            return float("nan")
+        idle = float(match.group(1))
+        logger.debug(f"CPU idle: {idle}%, usage: {100.0 - idle}%")
+        return 100.0 - idle
     except Exception as e:
         logger.error(f"CPU usage collection failed: {e}")
         return float("nan")
@@ -470,13 +468,16 @@ def temperature() -> float:
         out = run_cmd("sensors")
         temps = []
         for line in out.splitlines():
-            if "temp" in line.lower() and "+" in line and "°C" in line:
+            # Match a "<label>: +45.0°C" reading, e.g. coretemp's
+            # "Package id 0:"/"Core 0:", k10temp's "Tdie:", or "temp1:".
+            # Anchoring on the label colon instead of the literal "temp"
+            # substring keeps the common CPU sources parseable and naturally
+            # ignores annotations like "(high = +84.0°C)" that never follow
+            # the colon directly.
+            match = re.match(r"^[^:]+:\s*\+?(\d+(?:\.\d+)?)\s*°C", line)
+            if match:
                 try:
-                    start = line.find('+')
-                    end = line.find('°C')
-                    if start != -1 and end != -1:
-                        temp_val = float(line[start + 1:end])
-                        temps.append(temp_val)
+                    temps.append(float(match.group(1)))
                 except Exception as e:
                     logger.debug(f"Temperature parse error: {e}")
                     pass
@@ -694,7 +695,10 @@ def collect():
             new_metrics["temperature_celsius"] = temperature()
             new_metrics["smart_health_status"] = smart_health()
         else:
-            new_metrics["temperature_celsius"] = 0.0
+            # VM mode skips hardware-specific metrics, so no sensor reading
+            # exists. Omit the key (like process_count) instead of exporting
+            # a fabricated 0.0°C that dashboards would show as real data.
+            # smart_health_status keeps its documented -1 (N/A) sentinel.
             new_metrics["smart_health_status"] = -1
         # Publish under the same lock used by scrapers. Rebuilding the dict
         # also removes per-device keys for devices that disappeared.
@@ -749,15 +753,13 @@ class MetricsHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         logger.debug(f"Handling GET request for path: {self.path}")
-        # Track whether a status line is already on the wire: once the
-        # response is committed (e.g. the client disconnects mid-write of the
-        # 200 body), a 500 can no longer be sent and would only corrupt the
-        # stream or raise a secondary exception.
-        committed = False
+        # Once a status line has been written the response is committed: a
+        # second send_response() would corrupt it or raise on a dead socket.
+        response_started = False
         try:
             if self.path != "/metrics":
                 self.send_response(404)
-                committed = True
+                response_started = True
                 self.end_headers()
                 logger.warning(f"404 for path: {self.path}")
                 return
@@ -771,7 +773,7 @@ class MetricsHandler(http.server.BaseHTTPRequestHandler):
                     f"(last success ts={last_success}, now={now}, interval={interval})"
                 )
                 self.send_response(503)
-                committed = True
+                response_started = True
                 self.end_headers()
                 return
             snapshot["exporter_last_collection_timestamp"] = last_success
@@ -787,19 +789,21 @@ class MetricsHandler(http.server.BaseHTTPRequestHandler):
                 lines.append(f"{name} {value_str}")
             output = ("\n".join(lines) + "\n").encode()
             self.send_response(200)
-            committed = True
+            response_started = True
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.end_headers()
             self.wfile.write(output)
             logger.debug(f"Served /metrics: {len(snapshot)} metrics, {len(output)} bytes")
         except Exception as e:
             logger.error(f"Error serving /metrics: {e}", exc_info=True)
-            if committed:
-                # The status line and headers were already sent (e.g. the
-                # client disconnected mid-write); nothing to answer with.
+            if response_started:
+                # Headers are already on the wire (e.g. client disconnected
+                # mid-write); nothing can be salvaged by writing more.
                 return
-            self.send_response(500)
-            self.end_headers()
+            try:
+                self.send_error(500)
+            except Exception:
+                logger.debug("Could not send 500 response", exc_info=True)
 
     # Suppress default logging to stdout/stderr
     def log_message(self, *args, **kwargs):

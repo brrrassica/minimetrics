@@ -56,6 +56,50 @@ class CommandOutputParsingTests(unittest.TestCase):
         self.assertAlmostEqual(exporter.cpu_usage(), 2.0)
 
     @patch("exporter.run_cmd")
+    def test_cpu_usage_uses_last_of_two_iterations(self, run_cmd):
+        # procps-ng's first batch frame averages since boot; only the last
+        # frame reflects current utilization.
+        run_cmd.return_value = (
+            "%Cpu(s):  0.5 us,  0.5 sy, 99.0 id\n"
+            "Tasks: 386 total\n"
+            "%Cpu(s): 70.0 us, 10.0 sy, 20.0 id\n"
+        )
+
+        self.assertAlmostEqual(exporter.cpu_usage(), 80.0)
+
+    @patch("exporter.run_cmd")
+    def test_cpu_usage_nan_without_cpu_line(self, run_cmd):
+        run_cmd.return_value = "top: failed tty get\n"
+
+        self.assertTrue(math.isnan(exporter.cpu_usage()))
+
+    @patch("exporter.run_cmd")
+    def test_temperature_parses_coretemp_package_line(self, run_cmd):
+        run_cmd.return_value = (
+            "coretemp-isa-0000\n"
+            "Adapter: ISA adapter\n"
+            "Package id 0:  +45.0°C  (high = +84.0°C, crit = +100.0°C)\n"
+            "Core 0:        +43.0°C  (high = +84.0°C, crit = +100.0°C)\n"
+            "Core 1:        +47.0°C  (high = +84.0°C, crit = +100.0°C)\n"
+        )
+
+        self.assertAlmostEqual(exporter.temperature(), 45.0)
+
+    @patch("exporter.run_cmd")
+    def test_temperature_parses_k10temp_lines_without_temp_label(self, run_cmd):
+        run_cmd.return_value = "k10temp-pci-00c3\nAdapter: PCI adapter\nTdie: +52.5°C\nTctl: +72.5°C\n"
+
+        self.assertAlmostEqual(exporter.temperature(), 62.5)
+
+    @patch("exporter.run_cmd")
+    def test_temperature_still_parses_temp1_line(self, run_cmd):
+        run_cmd.return_value = (
+            "acpitz-acpi-0\nAdapter: ACPI interface\ntemp1: +31.0°C\n"
+        )
+
+        self.assertAlmostEqual(exporter.temperature(), 31.0)
+
+    @patch("exporter.run_cmd")
     def test_network_dropped_packets_sums_rx_and_tx_drops(self, run_cmd):
         run_cmd.return_value = (
             "Inter-|   Receive                        "
@@ -333,6 +377,15 @@ class MetricsStateTests(unittest.TestCase):
 
         self.assertNotIn("process_count", exporter.metrics)
 
+    def test_collect_omits_temperature_in_vm_mode(self):
+        # VM mode skips hardware-specific metrics; a fabricated 0.0°C must
+        # not be exported, while smart_health_status keeps its -1 sentinel.
+        with patch.multiple("exporter", **self.collector_patches()):
+            exporter.collect()
+
+        self.assertNotIn("temperature_celsius", exporter.metrics)
+        self.assertEqual(exporter.metrics["smart_health_status"], -1)
+
     def test_collect_uses_one_df_snapshot_for_both_filesystem_metrics(self):
         stats_mock = Mock(return_value=[("/dev/sda1", "ext4", 100, 25)])
 
@@ -450,52 +503,62 @@ class MetricsStateTests(unittest.TestCase):
         self.assertEqual(handler.status, 503)
         self.assertEqual(handler.wfile.getvalue(), b"")
 
-    def test_do_get_does_not_send_500_after_response_is_committed(self):
-        # A client disconnect mid-write raises BrokenPipeError after the 200
-        # status line and headers are already on the wire; appending a 500
-        # would corrupt the response with a second status line.
-        class BrokenWrite:
-            def write(self, _data):
-                raise BrokenPipeError("client disconnected")
-
+    def test_do_get_does_not_send_500_after_committed_response(self):
         exporter.metrics["cpu_usage_percent"] = 1.0
         exporter.last_success_ts = time.time()
-        handler = self._make_handler(wfile=BrokenWrite())
+        responses = []
+
+        class BrokenWriter:
+            def write(self, data):
+                raise BrokenPipeError("client went away")
+
+        handler = type(
+            "Handler",
+            (),
+            {
+                "path": "/metrics",
+                "wfile": BrokenWriter(),
+                "send_response": lambda self, code: responses.append(code),
+                "send_header": lambda self, key, value: None,
+                "end_headers": lambda self: None,
+            },
+        )()
 
         exporter.MetricsHandler.do_GET(handler)
 
-        self.assertEqual(handler.status, 200)
-        self.assertEqual(handler.responses, [200])
+        self.assertEqual(responses, [200])
 
-    def test_do_get_sends_500_when_nothing_is_committed(self):
-        # A failure before any status line is written must still produce 500.
-        exporter.metrics["cpu_usage_percent"] = 1.0
-        exporter.last_success_ts = time.time()
-        handler = self._make_handler()
+    def test_do_get_sends_500_when_nothing_was_committed(self):
+        responses = []
+        handler = type(
+            "Handler",
+            (),
+            {
+                "path": "/metrics",
+                "wfile": io.BytesIO(),
+                "send_response": lambda self, code: responses.append(code),
+                "send_error": lambda self, code: responses.append(("error", code)),
+                "send_header": lambda self, key, value: None,
+                "end_headers": lambda self: None,
+            },
+        )()
 
         with patch(
             "exporter.get_snapshot_and_freshness",
-            side_effect=RuntimeError("snapshot failed"),
+            side_effect=RuntimeError("boom"),
         ):
             exporter.MetricsHandler.do_GET(handler)
 
-        self.assertEqual(handler.status, 500)
-        self.assertEqual(handler.responses, [500])
+        self.assertEqual(responses, [("error", 500)])
 
-    def _make_handler(self, wfile=None):
-        def send_response(self, code):
-            self.status = code
-            self.responses.append(code)
-
+    def _make_handler(self):
         return type(
             "Handler",
             (),
             {
                 "path": "/metrics",
-                "wfile": wfile if wfile is not None else io.BytesIO(),
-                "responses": [],
-                "status": None,
-                "send_response": send_response,
+                "wfile": io.BytesIO(),
+                "send_response": lambda self, code: setattr(self, "status", code),
                 "send_header": lambda self, key, value: None,
                 "end_headers": lambda self: None,
             },
@@ -516,30 +579,18 @@ class LoadConfigValidationTests(unittest.TestCase):
             os.unlink(path)
 
     def test_invalid_interval_falls_back_to_default(self):
-        for bad in (0, -5, "15abc", None, True,
-                    float("inf"), float("-inf"), float("nan"), "inf", "nan"):
+        for bad in (0, -5, "15abc", None, True):
             with self.subTest(interval=bad):
                 cfg = self._load({"interval": bad})
                 self.assertEqual(cfg["interval"], exporter.DEFAULT_CONFIG["interval"])
 
-    def test_nonfinite_json_interval_literals_fall_back_to_default(self):
-        # json.loads accepts bare Infinity/NaN literals by default; both must
-        # be rejected because they break time.sleep() and the staleness gate.
-        for literal in ("Infinity", "NaN"):
-            with self.subTest(literal=literal):
-                with tempfile.NamedTemporaryFile(
-                    "w", suffix=".json", delete=False
-                ) as f:
-                    f.write(f'{{"interval": {literal}}}')
-                    path = f.name
-                try:
-                    with patch.object(exporter, "CONFIG_PATH", path):
-                        cfg = exporter.load_config()
-                finally:
-                    os.unlink(path)
-                self.assertEqual(
-                    cfg["interval"], exporter.DEFAULT_CONFIG["interval"]
-                )
+    def test_non_finite_interval_falls_back_to_default(self):
+        # JSON accepts Infinity/NaN, and float() accepts "inf"/"nan"; none of
+        # them are usable by time.sleep() or the staleness gate.
+        for bad in (float("inf"), float("-inf"), float("nan"), "inf", "nan"):
+            with self.subTest(interval=bad):
+                cfg = self._load({"interval": bad})
+                self.assertEqual(cfg["interval"], exporter.DEFAULT_CONFIG["interval"])
 
     def test_valid_interval_values_are_kept(self):
         self.assertEqual(self._load({"interval": 15})["interval"], 15)

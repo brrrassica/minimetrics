@@ -1,9 +1,9 @@
+import fcntl
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -21,7 +21,6 @@ class PidFileValidationTests(unittest.TestCase):
         self.bin = self.dir / "bin"
         self.bin.mkdir()
         self._write_stub("sudo", '#!/usr/bin/env bash\nexec "$@"\n')
-        self._write_stub("apt", "#!/usr/bin/env bash\nexit 0\n")
         self._write_stub("apt-get", "#!/usr/bin/env bash\nexit 0\n")
         self._write_stub("sleep", "#!/usr/bin/env bash\nexit 0\n")
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
@@ -182,25 +181,12 @@ class PidFileValidationTests(unittest.TestCase):
                       result.stdout)
         self.assertEqual(self.pidfile.read_text().strip(), str(process.pid))
 
-    def test_run_script_exits_without_starting_when_start_lock_is_held(self):
-        # Two concurrent start invocations must not both spawn a daemon: while
-        # one holds .exporter.lock, another must exit without spawning or
-        # overwriting the PID file.
-        lockfile = self.dir / ".exporter.lock"
-        holder = subprocess.Popen(
-            ["flock", str(lockfile), "-c",
-             f"{sys.executable} -c 'import time; time.sleep(5)'"],
-        )
-        self.addCleanup(holder.wait)
-        self.addCleanup(holder.kill)
-        # Wait until the holder actually owns the lock (flock -n then fails).
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if lockfile.exists() and subprocess.run(
-                ["flock", "-n", str(lockfile), "true"], check=False
-            ).returncode != 0:
-                break
-            time.sleep(0.05)
+    def test_run_script_warns_when_unprivileged_cannot_monitor_disks(self):
+        groups = subprocess.run(
+            ["id", "-nG"], capture_output=True, text=True
+        ).stdout.split()
+        if os.geteuid() == 0 or "disk" in groups:
+            self.skipTest("running with disk-monitoring privileges")
 
         result = subprocess.run(
             ["bash", str(self.dir / "run_exporter.sh")],
@@ -209,9 +195,55 @@ class PidFileValidationTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Another start invocation", result.stdout)
+        self.assertIn("cannot use iotop/smartctl", result.stderr)
+
+    @unittest.skipUnless(shutil.which("flock"), "flock command not available")
+    def test_run_script_defers_to_concurrent_start(self):
+        lockfile = self.dir / ".exporter.lock"
+        with open(lockfile, "w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            result = subprocess.run(
+                ["bash", str(self.dir / "run_exporter.sh")],
+                capture_output=True, text=True, timeout=10,
+                env=dict(self.env, PYTHON="/bin/true"),
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Another start is already in progress", result.stdout)
         self.assertNotIn("Exporter started", result.stdout)
         self.assertFalse(self.pidfile.exists())
+
+    @unittest.skipUnless(shutil.which("flock"), "flock command not available")
+    def test_run_script_releases_lock_after_starting_daemon(self):
+        fake_python = self.dir / "fake-python"
+        fake_python.write_text(
+            "#!/usr/bin/env bash\n"
+            f"exec {sys.executable} -c 'import time; time.sleep(30)'\n"
+        )
+        fake_python.chmod(0o755)
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "run_exporter.sh")],
+            capture_output=True, text=True, timeout=10,
+            env=dict(self.env, PYTHON=str(fake_python)),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Exporter started", result.stdout)
+        pid = int(self.pidfile.read_text())
+
+        def stop():
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+        self.addCleanup(stop)
+        # The daemon must not inherit the start lock, or later starts would
+        # always think another start is in progress.
+        with open(self.dir / ".exporter.lock", "w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 if __name__ == "__main__":
