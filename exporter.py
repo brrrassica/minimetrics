@@ -12,6 +12,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import atexit
 import http.server
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,9 @@ logger.info("Logging initialized")
 # Global reference to the HTTP server for graceful shutdown
 _http_server = None
 _shutdown_event = threading.Event()
+# Signal number that triggered shutdown (0 if no signal was received); used by
+# main() to report a conventional 128+signum exit status.
+_shutdown_signum = 0
 
 # Path to the JSON configuration file located next to this script
 CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.json")
@@ -226,7 +230,9 @@ def memory_usage() -> float:
                 try:
                     total = int(parts[1])
                     used = int(parts[2])
-                    percent = (used / total) * 100.0 if total else 0.0
+                    # Zero total (e.g. "Mem: 0 0 0") means unmeasurable, not
+                    # empty-but-healthy: export NaN like the other collectors.
+                    percent = (used / total) * 100.0 if total else float("nan")
                     logger.debug(f"Memory: used {used}/{total} ({percent}%)")
                     return percent
                 except Exception as e:
@@ -453,7 +459,9 @@ def per_device_filesystem_usage(stats: list | None = None) -> dict:
         if stats is None:
             stats = _block_filesystem_stats()
         for device, _fstype, total, used in stats:
-            usage[device] = (used / total) * 100.0 if total else 0.0
+            # Zero-total device: usage is unmeasurable, so export NaN (like
+            # the aggregate collector) instead of a fake healthy 0.0.
+            usage[device] = (used / total) * 100.0 if total else float("nan")
         logger.debug(f"Per-device filesystem: {len(usage)} block devices tracked")
         return usage
     except Exception as e:
@@ -494,10 +502,10 @@ def temperature() -> float:
 
 def smart_health() -> int:
     """Query all block devices with lsblk, check SMART health for each supported disk.
-    Returns 1 if all supported disks PASSED, 0 if any FAILED. Ignores disks where
-    smartctl explicitly reports SMART unavailable.
-    Returns -1 when collection fails, SMART is not applicable, or smartctl/lsblk
-    could not run (missing, timed out, or failed to query the device).
+    Returns 0 if any disk FAILED, -1 if any disk's health could not be assessed
+    (smartctl missing, timed out, or produced an unrecognized/empty result), and
+    1 only if all supported disks PASSED. Ignores disks where smartctl explicitly
+    reports SMART unavailable. Unknown results never mask a later FAILED disk.
     """
     try:
         # Get list of disk names
@@ -512,6 +520,10 @@ def smart_health() -> int:
 
         verified = 0
         unavailable = 0
+        # Aggregate result: 1 (all PASSED) unless some disk could not be
+        # assessed. A FAILED disk anywhere must win over earlier unknowns,
+        # so the scan continues past unknowns instead of returning early.
+        result = 1
         for disk in disks:
             device = f"/dev/{disk}"
             rc, out = run_cmd_checked(f"smartctl -a {device}")
@@ -519,10 +531,11 @@ def smart_health() -> int:
 
             if not out.strip():
                 # smartctl is missing, timed out, or failed before printing
-                # anything: the health check could not run, so report unknown
-                # instead of a false PASSED.
+                # anything: the health check could not run. Keep scanning so a
+                # later disk cannot be masked by this unknown result.
                 logger.warning(f"smartctl produced no output for {device} (rc={rc}), health unknown")
-                return -1
+                result = -1
+                continue
 
             # Check health first: NVMe (and some other) devices report the
             # overall-health line without the ATA-specific "SMART support is:"
@@ -537,7 +550,8 @@ def smart_health() -> int:
                 if "PASSED" not in health:
                     # An unrecognized result (e.g. UNKNOWN) is not a pass.
                     logger.warning(f"SMART health: unknown result on {device}: {health}")
-                    return -1
+                    result = -1
+                    continue
                 verified += 1
                 logger.debug(f"SMART health: PASSED on {device}")
                 continue
@@ -555,7 +569,8 @@ def smart_health() -> int:
                 logger.warning(f"No health result found for {device} (rc={rc}), health unknown")
             else:
                 logger.warning(f"smartctl could not query {device} (rc={rc}), health unknown")
-            return -1
+            result = -1
+            continue
 
         if verified == 0:
             # Nothing was actually assessed (e.g. every disk reports SMART
@@ -564,7 +579,7 @@ def smart_health() -> int:
             return -1
 
         logger.debug(f"All SMART health checks passed ({verified} verified, {unavailable} unavailable)")
-        return 1
+        return result
         
     except Exception as e:
         logger.error(f"SMART health collection failed: {e}")
@@ -581,7 +596,9 @@ def swap_usage_percent() -> float:
                 try:
                     total = int(parts[1])
                     used = int(parts[2])
-                    percent = (used / total) * 100.0 if total else 0.0
+                    # Zero total (no swap configured) means unmeasurable, not
+                    # empty-but-healthy: export NaN per the README contract.
+                    percent = (used / total) * 100.0 if total else float("nan")
                     logger.debug(f"Swap: used {used}/{total} ({percent}%)")
                     return percent
                 except Exception as e:
@@ -757,7 +774,10 @@ class MetricsHandler(http.server.BaseHTTPRequestHandler):
         # second send_response() would corrupt it or raise on a dead socket.
         response_started = False
         try:
-            if self.path != "/metrics":
+            # BaseHTTPRequestHandler.path includes the query string
+            # (e.g. "/metrics?x=1"); compare only the path component so
+            # param-carrying scrape URLs still reach the snapshot logic.
+            if urlparse(self.path).path != "/metrics":
                 self.send_response(404)
                 response_started = True
                 self.end_headers()
@@ -814,7 +834,15 @@ def shutdown_handler(signum, frame):
     """Handle shutdown signals (SIGINT, SIGTERM) gracefully."""
     logger.info(f"Received signal {signum}, initiating graceful shutdown...")
     _shutdown_event.set()
-    sys.exit()
+    # Do not sys.exit() here: SystemExit raised at an arbitrary bytecode
+    # boundary can unwind through unrelated try/except/finally cleanup, and
+    # it would exit with status 0, making a signal-initiated stop
+    # indistinguishable from successful completion. Raising KeyboardInterrupt
+    # instead unwinds serve_forever into main()'s existing KeyboardInterrupt
+    # branch, which turns this into a conventional 128+signum exit status.
+    global _shutdown_signum
+    _shutdown_signum = signum
+    raise KeyboardInterrupt
 
 def start_http_server():
     global _http_server
@@ -869,7 +897,11 @@ def main():
         logger.info("Collector thread started")
         start_http_server()
     except KeyboardInterrupt:
-        logger.info("Main loop interrupted by user")
+        signum = _shutdown_signum or signal.SIGINT
+        logger.info(f"Main loop interrupted by signal {signum}")
+        # Conventional 128+signum exit status so supervisors can distinguish
+        # a signal-initiated stop from successful completion (exit 0).
+        sys.exit(128 + signum)
     except Exception as e:
         logger.error(f"Main startup failed: {e}")
         raise
