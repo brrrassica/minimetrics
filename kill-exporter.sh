@@ -29,6 +29,21 @@ if ! kill -0 "$PID" 2>/dev/null; then
     exit 0
 fi
 
+# Wait up to ~2s for *pid* to disappear; returns non-zero if it survives.
+# A zombie counts as gone: the process has exited and cannot run again, it
+# is only waiting for its parent to reap it, and kill can never signal it
+# back to life.
+wait_for_exit() {
+    local pid=$1 waited=0 state
+    while kill -0 "$pid" 2>/dev/null; do
+        state=$(sed -n 's/^.*) \([A-Za-z]\) .*/\1/p' "/proc/$pid/stat" 2>/dev/null)
+        [ "$state" = "Z" ] && return 0
+        [ "$waited" -ge 20 ] && return 1
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+}
+
 echo "Stopping exporter daemon with PID $PID"
 if sudo kill -TERM "$PID" 2>/dev/null; then
     echo "Exporter stopped successfully."
@@ -40,12 +55,18 @@ if sudo kill -TERM "$PID" 2>/dev/null; then
         echo "PID file cleaned up."
     else
         echo "Process may not have stopped gracefully. Force killing..."
-        sudo kill -KILL "$PID"
-        rm -f "$PIDFILE"
+        sudo kill -KILL "$PID" 2>/dev/null
+        if wait_for_exit "$PID"; then
+            rm -f "$PIDFILE"
+            echo "PID file cleaned up."
+        else
+            echo "Failed to kill exporter. Check permissions or PID validity."
+            exit 1
+        fi
     fi
 else
     echo "Failed to send TERM signal. Attempting force kill..."
-    if sudo kill -KILL "$PID" 2>/dev/null; then
+    if sudo kill -KILL "$PID" 2>/dev/null && wait_for_exit "$PID"; then
         rm -f "$PIDFILE"
         echo "Exporter force-killed."
     else
