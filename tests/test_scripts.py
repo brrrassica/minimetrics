@@ -138,6 +138,41 @@ class PidFileValidationTests(unittest.TestCase):
         self.assertFalse(self.pidfile.exists())
         self.assertIsNone(process.poll())
 
+    def test_kill_script_keeps_pidfile_when_force_kill_silently_fails(self):
+        process = self._start_exporter()
+        self.pidfile.write_text(f"{process.pid}\n")
+        # sudo reports success but never signals, simulating a raced or
+        # permission-blocked kill that leaves the exporter running.
+        self._write_stub("sudo", "#!/usr/bin/env bash\nexit 0\n")
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "kill-exporter.sh")],
+            capture_output=True, text=True, env=self.env, timeout=10,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Failed to kill exporter", result.stdout)
+        self.assertEqual(self.pidfile.read_text().strip(), str(process.pid))
+        self.assertIsNone(process.poll())
+
+    def test_kill_script_keeps_pidfile_when_term_fails_and_kill_fails(self):
+        process = self._start_exporter()
+        self.pidfile.write_text(f"{process.pid}\n")
+        # TERM is refused, KILL "succeeds" without signaling.
+        self._write_stub(
+            "sudo", '#!/usr/bin/env bash\n[ "$2" = "-KILL" ] && exit 0\nexit 1\n'
+        )
+
+        result = subprocess.run(
+            ["bash", str(self.dir / "kill-exporter.sh")],
+            capture_output=True, text=True, env=self.env, timeout=10,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Failed to kill exporter", result.stdout)
+        self.assertEqual(self.pidfile.read_text().strip(), str(process.pid))
+        self.assertIsNone(process.poll())
+
     def test_run_script_treats_invalid_pid_as_stale_and_starts(self):
         self.pidfile.write_text("0\n")
 
